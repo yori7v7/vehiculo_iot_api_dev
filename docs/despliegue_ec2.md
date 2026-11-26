@@ -1,5 +1,7 @@
 # Práctica 2.6: despliegue persistente en EC2 Windows Server
 
+Guía histórica de la práctica 2.6. Para el contrato, la instalación y la operación de la plataforma vigente, consulta la [guía técnica 4.3](4.3/README.md) y la [actualización de permisos](4.3/actualizacion-permisos.md).
+
 La API de la práctica 2.5 conserva su arquitectura por capas, las seis tablas,
 los 21 Stored Procedures y los contratos de movimiento, historial, DEMO y
 WebSocket. Esta guía prepara su ejecución persistente en Windows Server 2025.

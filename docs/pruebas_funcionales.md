@@ -1,5 +1,7 @@
 # Preparación de las tres pruebas funcionales — Thunder Client
 
+Plan histórico del contrato anterior. Las pruebas automatizadas, las verificaciones productivas y el resultado físico de la corrección vigente se distinguen en la [guía técnica 4.3](4.3/README.md#resultados-de-la-corrección).
+
 Estado: **pendientes de autorización y ejecución**. Este documento prepara
 solicitudes y criterios; no acredita que se hayan ejecutado. Durante la etapa 7
 no se envían movimientos, DEMO, creaciones, actualizaciones ni eliminaciones
@@ -8,7 +10,7 @@ pruebas funcionales principales.
 
 ## Configuración e identificación de recursos
 
-Iniciar FastAPI localmente con el comando del [README](../README.md). La base
+Iniciar FastAPI localmente en el modo histórico descrito en la [portada de la revisión 4.2](https://github.com/yori7v7/vehiculo_iot_api_dev/blob/37e08f9a5f6183738705805270490e67c322424d/README.md). La base
 HTTP es `http://localhost:8000`; Swagger está en `/docs` y el monitoreo utiliza
 `ws://localhost:8000/ws/vehiculos/{id_vehiculo}`.
 

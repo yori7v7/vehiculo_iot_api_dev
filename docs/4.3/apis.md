@@ -1,6 +1,6 @@
 # Inventario local de la API
 
-Inventario HTTP por modo de ejecución. La restauración 4.2 es un laboratorio histórico. El contrato vigente se documenta en Swagger 4.3. Los WebSockets se describen al final.
+Inventario HTTP por modo de ejecución. La restauración 4.2 es un laboratorio histórico. El contrato vigente se publica en [Swagger 4.3](https://100-30-4-62.nip.io/docs) y [OpenAPI](https://100-30-4-62.nip.io/openapi.json). La [guía técnica](README.md) explica la autorización y el alcance de la evidencia.
 
 ## API de restauración 4.2 (histórica)
 
@@ -47,7 +47,7 @@ Inventario HTTP por modo de ejecución. La restauración 4.2 es un laboratorio h
 | PUT | /plataforma/usuarios/{client}/acceso | Client Access | HTTPBearer | Access | 204 ver OpenAPI |
 | GET | /plataforma/modelos | Models | HTTPBearer | — | 200 ver OpenAPI |
 | POST | /plataforma/modelos | Add Model | HTTPBearer | Model | 201 ver OpenAPI |
-| PUT | /plataforma/modelos/{model} | Update Model | HTTPBearer | Model | 200 ver OpenAPI |
+| PUT | /plataforma/modelos/{model} | Guardar el modelo y los indicadores por capacidad | HTTPBearer de administrador | Model | 200 con ID del modelo |
 | GET | /plataforma/unidades | Units | HTTPBearer | — | 200 ver OpenAPI |
 | POST | /plataforma/unidades | Add Unit | HTTPBearer | NewUnit | 201 ver OpenAPI |
 | PUT | /plataforma/unidades/{vehicle} | Update Unit | HTTPBearer | Unit | 200 ver OpenAPI |
@@ -66,20 +66,20 @@ Inventario HTTP por modo de ejecución. La restauración 4.2 es un laboratorio h
 | DELETE | /plataforma/reservas/{vehicle} | Cancel Reservation | HTTPBearer | — | 204 ver OpenAPI |
 | GET | /plataforma/vehiculos | My Vehicles | HTTPBearer | — | 200 ver OpenAPI |
 | GET | /plataforma/vehiculos/{vehicle} | Get Vehicle | HTTPBearer | — | 200 VehicleResponse |
-| GET | /plataforma/vehiculos/{vehicle}/comandos | Get Commands | HTTPBearer | — | 200 lista[CommandResponse] |
-| GET | /plataforma/vehiculos/{vehicle}/despacho | Consultar la disponibilidad del enlace de dispositivo autorizado | HTTPBearer | — | 200 ver OpenAPI |
+| GET | /plataforma/vehiculos/{vehicle}/comandos | Consultar el catálogo efectivo de la sesión y la unidad | HTTPBearer | — | 200 lista[CommandResponse] |
+| GET | /plataforma/vehiculos/{vehicle}/despacho | Consultar el enlace de dispositivo y la revisión del catálogo del comprador | HTTPBearer | — | 200 ver OpenAPI |
 | GET | /plataforma/vehiculos/{vehicle}/estado | Get State | HTTPBearer | — | 200 StateResponse o null |
 | GET | /plataforma/vehiculos/{vehicle}/historial | History | HTTPBearer | — | 200 lista[HistoryResponse] |
-| POST | /plataforma/vehiculos/{vehicle}/movimientos | Move | HTTPBearer | MovementRequest | 200 MovementResponse |
+| POST | /plataforma/vehiculos/{vehicle}/movimientos | Autorizar y registrar un movimiento de la unidad | HTTPBearer | MovementRequest | 200 MovementResponse |
 | GET | /plataforma/vehiculos/{vehicle}/demos | Available Demos | HTTPBearer | — | 200 lista[DemoResponse] |
 | GET | /plataforma/vehiculos/{vehicle}/demos/{demo}/movimientos | Demo Steps | HTTPBearer | — | 200 lista[DemoMovementResponse] |
 | POST | /plataforma/vehiculos/{vehicle}/demos/{demo}/ejecutar | Start Demo | HTTPBearer | — | 202 DemoExecutionResponse |
 | POST | /plataforma/vehiculos/{vehicle}/demos/{demo}/cancelar | Cancel Demo | HTTPBearer | — | 200 DemoExecutionResponse |
 | POST | /plataforma/vehiculos/{vehicle}/ticket | New Ticket | HTTPBearer | — | 201 ver OpenAPI |
 
-En `PUT /plataforma/modelos/{model}`, cada capacidad existente conserva su `codigo` y `nombre`. `habilitada` controla el acceso del comprador e `invitado` el de una exhibición reservada. El PUT exitoso devuelve `200 {"id": model}` y el GET de modelos devuelve los indicadores guardados.
+En `PUT /plataforma/modelos/{model}`, la edición de indicadores conserva el `codigo` y `nombre` de las capacidades registradas. Modificar su pertenencia al catálogo devuelve 409 si el modelo tiene unidades o DEMOS referenciadas. `habilitada` aplica a las unidades vendidas del modelo e `invitado` a la exhibición reservada. Omitir `habilitada` en una capacidad existente conserva el valor anterior. El PUT exitoso devuelve HTTP 200 con `id` y `GET /plataforma/modelos` devuelve los indicadores persistidos.
 
-Para el comprador, `GET /plataforma/vehiculos/{vehicle}/despacho` incluye `revision_comandos` para detectar cambios en el catálogo efectivo. El POST de movimiento recibe `id_comando`, el identificador de la fila de la unidad. Un comando fuera del catálogo efectivo devuelve 404. Una secuencia incompatible devuelve 409. Si DEMO_ORIGINAL está habilitado, su solicitud devuelve 409 cuando el enlace o el resto del catálogo impiden iniciarla.
+Para el comprador, `GET /plataforma/vehiculos/{vehicle}/despacho` incluye `revision_comandos`, una cadena con los `id_comando` efectivos en orden y separados por comas. La consola la usa para detectar cambios y vuelve a consultar el catálogo. El POST de movimiento recibe `id_comando`, el identificador de la fila de la unidad. El servidor contrasta ese identificador con el catálogo vigente antes de escribir el estado o el historial. Un comando fuera del catálogo efectivo devuelve 404. La preparación de una DEMO con pasos incompatibles devuelve 409. Si el comando `DEMO_ORIGINAL` está habilitado, su solicitud devuelve 409 cuando el enlace o el resto del catálogo impiden iniciarla.
 
 ## Canales WebSocket 4.3
 
