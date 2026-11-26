@@ -39,7 +39,7 @@ for ($attempt = 0; $attempt -lt 20; $attempt++) {
 if (!$ready) { throw 'No se pudo verificar la instancia aislada.' }
 Get-Content -LiteralPath $sql -Raw -Encoding UTF8 | & $mysql @connection
 if ($LASTEXITCODE) { throw 'Falló la carga del esquema histórico.' }
-foreach ($migration in @('000_preflight','001_plataforma_schema','002_plataforma_data','003_verify')) {
+foreach ($migration in @('000_preflight','001_plataforma_schema','002_plataforma_data','003_verify','004_capacidad_habilitada')) {
     Get-Content -LiteralPath (Join-Path $repo "scripts/migrations/$migration.sql") -Raw -Encoding UTF8 |
         & $mysql @connection vehiculo_iot |
         Tee-Object -FilePath (Join-Path $build "$migration.txt")

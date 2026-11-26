@@ -13,33 +13,30 @@ from app.models.vehicles import VehicleResponse
 from app.repositories.state import StateRepository
 from app.repositories.vehicles import VehicleRepository
 from app.websocket.publisher import MovementEventPublisher
+from .capabilities import command_catalog, permits_original
 from .demos import AuthorizedDemo, demo_entry, descriptions, operational_steps
 from .models import Id
-from .security import Actor, Database, all_rows, audit, authorized_unit, conflict, missing, one
+from .security import Actor, Database, all_rows, audit, authorized_unit, conflict, missing
 
 router = APIRouter(prefix="/plataforma", tags=["4.3 Control y monitoreo"])
-COMMANDS_SQL = """
-    SELECT c.id_comando,c.id_vehiculo,c.nombre,c.codigo,c.descripcion,c.activo
-    FROM comandos c JOIN iot_capacidad a ON c.codigo=a.codigo AND c.nombre=a.nombre
-    WHERE c.id_vehiculo=%s AND a.modelo=%s AND c.activo
-    AND (%s=0 OR c.codigo=0 OR (a.invitado AND c.codigo NOT IN (64,128)))
-"""
 
 
-def allowed_command(cursor, key, vehicle, command_id, *, lock=False):
+def allowed_command(cursor, key, vehicle, command_id, *, lock=False, check_original=True):
     actor, row = authorized_unit(cursor, key, vehicle, lock=lock)
     if not row["activo"] or not row["modelo_activo"]:
         raise conflict("Unidad inactiva.")
-    command = one(cursor, COMMANDS_SQL + " AND c.id_comando=%s",
-                  (vehicle, row["modelo"], actor.role == "invitado", command_id))
+    commands = command_catalog(cursor, row, actor.role)
+    command = next((item for item in commands.values() if item["id_comando"] == command_id), None)
     if not command:
         raise missing()
+    if check_original and command["codigo"] == 64 and not permits_original(commands):
+        raise conflict("DEMO original requiere todos los comandos del modelo habilitados y activos en la unidad.")
     return actor, command
 
 
 def command_code(db, key, vehicle, command_id):
     with db.transaction(read_only=True) as connection, connection.cursor() as cursor:
-        _, command = allowed_command(cursor, key, vehicle, command_id)
+        _, command = allowed_command(cursor, key, vehicle, command_id, check_original=False)
         return command["codigo"]
 
 
@@ -71,18 +68,28 @@ def get_vehicle(vehicle: Id, actor: Actor, db: Database):
 def get_commands(vehicle: Id, actor: Actor, db: Database, request: Request):
     with db.transaction(read_only=True) as connection, connection.cursor() as cursor:
         current, row = authorized_unit(cursor, actor.key, vehicle)
+        if not (row["activo"] and row["modelo_activo"]):
+            return []
+        commands = command_catalog(cursor, row, current.role)
         ready = request.app.state.websocket_manager.dispatch_status(vehicle)["demo_original"]
-        return all_rows(cursor, COMMANDS_SQL + " AND (%s OR c.codigo<>64) ORDER BY c.id_comando",
-                        (vehicle, row["modelo"], current.role == "invitado", ready))
+        original_ready = ready and permits_original(commands)
+        return [command for code, command in commands.items() if code != 64 or original_ready]
 
 
 @router.get("/vehiculos/{vehicle}/despacho")
 def dispatch_status(vehicle: Id, actor: Actor, db: Database, request: Request):
+    status = request.app.state.websocket_manager.dispatch_status(vehicle)
     with db.transaction(read_only=True) as connection, connection.cursor() as cursor:
         current, row = authorized_unit(cursor, actor.key, vehicle)
-    status = request.app.state.websocket_manager.dispatch_status(vehicle)
-    if current.role != "usuario" or not (row["activo"] and row["modelo_activo"]):
-        status["demo_original"] = False
+        commands = command_catalog(cursor, row, current.role) if (
+            current.role == "usuario" and row["activo"] and row["modelo_activo"]
+        ) else {}
+        status["demo_original"] = status["demo_original"] and permits_original(commands)
+        if current.role == "usuario":
+            status["revision_comandos"] = ",".join(
+                str(command["id_comando"]) for code, command in commands.items()
+                if code != 64 or status["demo_original"]
+            )
     return status
 
 

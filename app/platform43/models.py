@@ -39,6 +39,7 @@ class Capability(Payload):
     codigo: Code
     nombre: Annotated[Name, Field(max_length=60)]
     invitado: bool = False
+    habilitada: bool = True
 
 
 class Model(Payload):

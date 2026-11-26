@@ -103,6 +103,7 @@ def create_app() -> FastAPI:
         application.description = "Plataforma IoT con autenticación individual, reservas exclusivas y autorización por unidad."
         application.state.platform_origins = origins
         application.state.platform_lock = asyncio.Lock()
+        application.state.demo_step_lock = asyncio.Lock()
         application.state.platform_database = MySQLDatabase(settings)
         application.state.websocket_manager = sockets.PlatformEvents(
             dispatch=settings.platform43_dispatch and settings.app_env == "production",
@@ -115,7 +116,9 @@ def create_app() -> FastAPI:
         for router in (vehicles_router, commands_router, state_router, history_router, movement_router,
                        demos_router, demo_execution_router, websocket_router):
             application.include_router(router)
-    application.state.demo_execution_manager = DemoExecutionManager(application.state.websocket_manager)
+    application.state.demo_execution_manager = DemoExecutionManager(
+        application.state.websocket_manager, step_lock=getattr(application.state, "demo_step_lock", None)
+    )
 
     @application.exception_handler(RequestValidationError)
     async def validation(request: Request, error: RequestValidationError):

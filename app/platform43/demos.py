@@ -7,6 +7,7 @@ from app.repositories.state import StateRepository
 from app.database.procedures import StoredProcedureExecutor
 from app.services.demo_execution import DemoExecutionCancelled
 from .admin import admin_transaction
+from .capabilities import command_catalog
 from .models import Demo, HORN_MAX_MS, Id
 from .security import Actor, Admin, Database, all_rows, audit, authorized_unit, conflict, missing, one
 
@@ -37,16 +38,17 @@ def steps(cursor, demo):
 
 def operational_steps(cursor, row, demo):
     plan = all_rows(cursor, """
-        SELECT p.id AS id_demo_movimiento,p.orden,p.codigo,p.duracion_ms,p.pausa_ms,
-        c.id_comando,c.nombre comando FROM iot_paso p
-        LEFT JOIN iot_capacidad a ON a.modelo=%s AND a.codigo=p.codigo
-        LEFT JOIN comandos c ON c.id_vehiculo=%s AND c.codigo=p.codigo AND c.nombre=a.nombre AND c.activo
-        WHERE p.demo=%s ORDER BY p.orden
-    """, (row["modelo"], row["vehiculo"], demo))
-    if not plan or any(item["id_comando"] is None or item["codigo"] == 64
-                       or (item["codigo"] == 128 and item["duracion_ms"] > HORN_MAX_MS) for item in plan):
-        raise conflict("La secuencia no es compatible con los comandos activos de la unidad.")
-    return plan
+        SELECT id AS id_demo_movimiento,orden,codigo,duracion_ms,pausa_ms
+        FROM iot_paso WHERE demo=%s ORDER BY orden
+    """, (demo,))
+    if not plan or any(item["codigo"] == 64 or (item["codigo"] == 128 and item["duracion_ms"] > HORN_MAX_MS)
+                       for item in plan):
+        raise conflict("La secuencia no es compatible con los comandos habilitados de la unidad.")
+    commands = command_catalog(cursor, row, "usuario")
+    if any(item["codigo"] not in commands for item in plan):
+        raise conflict("La secuencia no es compatible con los comandos habilitados de la unidad.")
+    return [dict(item, id_comando=commands[item["codigo"]]["id_comando"],
+                 comando=commands[item["codigo"]]["nombre"]) for item in plan]
 
 
 def save(cursor, data, model, *, row=None, owner=None, demo=None):
@@ -166,6 +168,8 @@ class AuthorizedDemo:
             actor, row = authorized_unit(cursor, self.actor.key, vehicle, lock=True)
             if self.version != row["version"]:
                 raise DemoExecutionCancelled()
+            if not row["activo"] or not row["modelo_activo"]:
+                raise conflict("Unidad inactiva.")
             demo_entry(cursor, row, actor, plan.demo.id_demo)
             if movement.model_dump() not in operational_steps(cursor, row, plan.demo.id_demo):
                 raise conflict("La secuencia cambió durante la ejecución.")

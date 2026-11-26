@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from os import getenv
 from secrets import token_urlsafe
 from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -62,6 +64,24 @@ def model(client, admin, suffix):
         {"codigo": 64, "nombre": "DEMO_ORIGINAL"},
     ]}
     return ok(client.post(f"{P}/modelos", headers=headers(admin), json=data), 201)["id"]
+
+
+def forklift(sku):
+    return {"sku": sku, "nombre": "HJ2025-1D", "publico": True, "capacidades": [
+        {"codigo": code, "nombre": name, "invitado": code == 8}
+        for code, name in (
+            (0, "DETENER"), (1, "AVANZAR"), (2, "RETROCEDER"), (4, "IZQUIERDA"),
+            (5, "AVANZAR_IZQUIERDA"), (6, "RETROCEDER_IZQUIERDA"), (8, "DERECHA"),
+            (9, "AVANZAR_DERECHA"), (10, "RETROCEDER_DERECHA"), (16, "LUCES"),
+            (32, "VELOCIDAD"), (64, "DEMO_ORIGINAL"), (128, "CLAXON"),
+        )
+    ]}
+
+
+def set_enabled(data, code, enabled):
+    return {**data, "capacidades": [
+        dict(cap, habilitada=enabled) if cap["codigo"] == code else cap for cap in data["capacidades"]
+    ]}
 
 
 def new_unit(client, admin, model_id, series, state="inventario"):
@@ -225,16 +245,8 @@ def test_inventory_access_history_demo_and_websocket(platform):
 def test_update_guest_permissions_on_referenced_model(platform):
     client, _, admin, suffix, password = platform
     buyer, _ = add_client(client, admin, suffix, password, "comprador")
-    caps = [
-        {"codigo": code, "nombre": name, "invitado": code == 8}
-        for code, name in (
-            (0, "DETENER"), (1, "AVANZAR"), (2, "RETROCEDER"), (4, "IZQUIERDA"),
-            (5, "AVANZAR_IZQUIERDA"), (6, "RETROCEDER_IZQUIERDA"), (8, "DERECHA"),
-            (9, "AVANZAR_DERECHA"), (10, "RETROCEDER_DERECHA"), (16, "LUCES"),
-            (32, "VELOCIDAD"), (64, "DEMO_ORIGINAL"), (128, "CLAXON"),
-        )
-    ]
-    data = {"sku": suffix, "nombre": "HJ2025-1D", "publico": True, "capacidades": caps}
+    data = forklift(suffix)
+    caps = data["capacidades"]
     model_id = ok(client.post(f"{P}/modelos", headers=headers(admin), json=data), 201)["id"]
     path = f"{P}/modelos/{model_id}"
     sold = new_unit(client, admin, model_id, suffix)
@@ -260,7 +272,7 @@ def test_update_guest_permissions_on_referenced_model(platform):
     assert ok(client.put(path, headers=headers(admin), json=payload)) == {"id": model_id}
     edited = next(item for item in ok(client.get(f"{P}/modelos", params={"despues": model_id - 1},
                                                 headers=headers(admin))) if item["id"] == model_id)
-    assert edited["capacidades"] == updated
+    assert edited["capacidades"] == [dict(cap, habilitada=True) for cap in updated]
     assert ok(client.get(buyer_path, headers=headers(buyer))) == buyer_commands
     assert {row["codigo"] for row in ok(client.get(guest_path, headers=headers(guest)))} == {0, 1, 8}
     assert ok(client.get(f"{P}/unidades", params={"q": suffix}, headers=headers(admin))) == units
@@ -275,6 +287,186 @@ def test_update_guest_permissions_on_referenced_model(platform):
     private = [dict(cap, invitado=True) if cap["codigo"] == 128 else cap for cap in updated]
     for changed, status in ((removed, 409), (renamed, 409), (private, 422)):
         assert client.put(path, headers=headers(admin), json={**data, "capacidades": changed}).status_code == status
+
+
+@pytest.fixture
+def sold_forklift(platform):
+    client, db, admin, suffix, password = platform
+    buyer, email = add_client(client, admin, suffix, password, "buyer")
+    data = forklift(suffix)
+    mid = ok(client.post(f"{P}/modelos", headers=headers(admin), json=data), 201)["id"]
+    vehicle = new_unit(client, admin, mid, suffix)
+    ok(client.put(f"{P}/unidades/{vehicle}/asignacion", headers=headers(admin),
+                  json={"propietario": buyer["id"], "version": 1}))
+    # Only an in-process fake can receive dispatch. The device endpoint stays disabled.
+    events = client.app.state.websocket_manager
+    assert not events.device_connections and not events.dispatch
+    device = SimpleNamespace(send_json=AsyncMock(), close=AsyncMock())
+    events.dispatch = True
+    events.devices[vehicle] = (device, lambda: None, True)
+    return client, db, admin, buyer, email, password, data, mid, vehicle, device
+
+
+def command_ids(client, base, buyer):
+    return {item["codigo"]: item["id_comando"]
+            for item in ok(client.get(base + "/comandos", headers=headers(buyer)))}
+
+
+def send(client, base, buyer, command):
+    return client.post(base + "/movimientos", headers=headers(buyer), json={"id_comando": command})
+
+
+def test_buyer_permissions_persist_across_sessions_and_application_restart(sold_forklift):
+    client, db, admin, buyer, email, password, data, mid, vehicle, device = sold_forklift
+    path, base = f"{P}/modelos/{mid}", f"{P}/vehiculos/{vehicle}"
+    commands = command_ids(client, base, buyer)
+    assert {2, 6, 10, 64} <= commands.keys()
+    demo = {"nombre": "Reversa", "pasos": [{"codigo": 6, "duracion_ms": 45, "pausa_ms": 0}]}
+    demo_id = ok(client.post(path + "/demos", headers=headers(admin), json=demo), 201)["id"]
+    private = base + "/demos/privadas"
+    private_id = ok(client.post(private, headers=headers(buyer), json=demo), 201)["id"]
+    unit_path = f"{P}/unidades/{vehicle}/titularidad"
+    ownership = ok(client.get(unit_path, headers=headers(admin)))
+    units = ok(client.get(f"{P}/unidades", params={"q": data["sku"]}, headers=headers(admin)))
+    ok(send(client, base, buyer, commands[2]))
+    movements = ok(client.get(base + "/historial", headers=headers(buyer)))
+    device.send_json.reset_mock()
+    revision = ok(client.get(base + "/despacho", headers=headers(buyer)))["revision_comandos"]
+    assert revision == ",".join(map(str, commands.values()))
+
+    disabled = set_enabled(data, 2, False)
+    assert ok(client.put(path, headers=headers(admin), json=disabled)) == {"id": mid}
+    # A client using the old payload may still edit the model without losing the saved flag.
+    assert ok(client.put(path, headers=headers(admin), json=data)) == {"id": mid}
+    edited = ok(client.get(f"{P}/modelos?despues={mid - 1}", headers=headers(admin)))[0]
+    assert [(cap["codigo"], cap["nombre"]) for cap in edited["capacidades"]] == [
+        (cap["codigo"], cap["nombre"]) for cap in data["capacidades"]
+    ]
+    assert {cap["codigo"] for cap in edited["capacidades"] if not cap["habilitada"]} == {2}
+    with db.transaction(read_only=True) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT codigo,habilitada,invitado FROM iot_capacidad WHERE modelo=%s AND codigo=2", (mid,))
+        assert cursor.fetchone() == {"codigo": 2, "habilitada": 0, "invitado": 0}
+        cursor.execute("SELECT id_comando,activo FROM comandos WHERE id_vehiculo=%s AND codigo=2", (vehicle,))
+        assert cursor.fetchone() == {"id_comando": commands[2], "activo": 1}
+    newly_logged = ok(client.post(P + "/sesion", json={"email": email, "password": password}))
+    for session in (buyer, newly_logged):
+        assert set(command_ids(client, base, session)) == set(commands) - {2, 6, 10, 64}
+        for code in (2, 6, 10):
+            assert send(client, base, session, commands[code]).status_code == 404
+        assert send(client, base, session, commands[64]).status_code == 409
+    dispatch = ok(client.get(base + "/despacho", headers=headers(buyer)))
+    assert dispatch["demo_original"] is False
+    assert dispatch["revision_comandos"] == ",".join(map(str, command_ids(client, base, buyer).values()))
+    assert dispatch["revision_comandos"] != revision
+    for did in (demo_id, private_id):
+        demo_path = base + f"/demos/{did}"
+        assert client.get(demo_path + "/movimientos", headers=headers(buyer)).status_code == 409
+        assert client.post(demo_path + "/ejecutar", headers=headers(buyer)).status_code == 409
+    device.send_json.assert_not_called()
+    assert ok(client.get(base + "/historial", headers=headers(buyer))) == movements
+    assert ok(client.get(unit_path, headers=headers(admin))) == ownership
+    assert ok(client.get(f"{P}/unidades", params={"q": data["sku"]}, headers=headers(admin))) == units
+    assert ok(client.get(path + "/demos", headers=headers(admin)))[0]["pasos"] == demo["pasos"]
+    assert ok(client.get(private, headers=headers(buyer)))[0]["pasos"] == demo["pasos"]
+    assert client.put(path, headers=headers(admin), json=set_enabled(disabled, 0, False)).status_code == 422
+    for code in (0, 1, 16, 32, 128):
+        assert ok(send(client, base, buyer, commands[code]))["codigo"] == code
+    assert [call.args[0]["codigo"] for call in device.send_json.await_args_list] == [0, 1, 16, 32, 128]
+
+    with TestClient(isolated_app()) as restarted:
+        after_restart = ok(restarted.post(P + "/sesion", json={"email": email, "password": password}))
+        assert set(command_ids(restarted, base, after_restart)) == set(commands) - {2, 6, 10, 64}
+        assert send(restarted, base, after_restart, commands[2]).status_code == 404
+        assert not restarted.app.state.websocket_manager.dispatch
+    ok(client.put(path, headers=headers(admin), json=set_enabled(data, 2, True)))
+    assert command_ids(client, base, buyer) == commands
+    assert ok(send(client, base, buyer, commands[2]))["codigo"] == 2
+
+
+@pytest.mark.parametrize(("code", "affected"), [(1, {5, 9}), (4, {5, 6}), (8, {9, 10}), (10, set()), (16, set()),
+                                                (32, set()), (64, set()), (128, set())])
+def test_other_permissions_and_active_unit_commands(sold_forklift, code, affected):
+    client, db, admin, buyer, _, _, data, mid, vehicle, device = sold_forklift
+    path, base = f"{P}/modelos/{mid}", f"{P}/vehiculos/{vehicle}"
+    commands = command_ids(client, base, buyer)
+    ok(client.put(path, headers=headers(admin), json=set_enabled(data, code, False)))
+    removed = affected | {code, 64}
+    assert set(command_ids(client, base, buyer)) == set(commands) - removed
+    for disabled in affected | {code}:
+        assert send(client, base, buyer, commands[disabled]).status_code == 404
+    device.send_json.assert_not_called()
+    with db.transaction() as connection, connection.cursor() as cursor:
+        cursor.execute("UPDATE comandos SET activo=FALSE WHERE id_comando=%s", (commands[2],))
+    assert {2, 6, 10}.isdisjoint(command_ids(client, base, buyer))
+    assert send(client, base, buyer, commands[6]).status_code == 404
+    device.send_json.assert_not_called()
+
+
+def test_original_requires_interruption_before_revoking_its_permissions(sold_forklift):
+    client, _, admin, buyer, _, _, data, mid, vehicle, device = sold_forklift
+    path, base = f"{P}/modelos/{mid}", f"{P}/vehiculos/{vehicle}"
+    commands = command_ids(client, base, buyer)
+    ok(send(client, base, buyer, commands[64]))
+    assert client.app.state.websocket_manager.dispatch_status(vehicle)["demo_original_pendiente"]
+    assert not isolated_app().state.websocket_manager.dispatch_status(vehicle)["demo_original_pendiente"]
+    conflict = client.put(path, headers=headers(admin), json=set_enabled(data, 2, False))
+    assert conflict.status_code == 409 and "CLAXON" in conflict.json()["detail"]
+    ok(send(client, base, buyer, commands[0]))
+    assert ok(client.get(base + "/despacho", headers=headers(buyer)))["demo_original_pendiente"]
+    ok(send(client, base, buyer, commands[128]))
+    ok(client.put(path, headers=headers(admin), json=set_enabled(data, 2, False)))
+    assert send(client, base, buyer, commands[64]).status_code == 409
+    assert [call.args[0]["codigo"] for call in device.send_json.await_args_list] == [64, 0, 128]
+
+
+def test_pending_demo_steps_recheck_permissions_after_successful_admin_update(sold_forklift):
+    import asyncio
+
+    client, _, admin, buyer, _, _, data, mid, vehicle, device = sold_forklift
+    path, base = f"{P}/modelos/{mid}", f"{P}/vehiculos/{vehicle}"
+    resume = asyncio.Event()
+    manager = client.app.state.demo_execution_manager
+
+    async def pause(_):
+        await resume.wait()
+
+    manager._sleep = pause
+    demo = {"nombre": "Avance y reversa", "pasos": [
+        {"codigo": 1, "duracion_ms": 45}, {"codigo": 10, "duracion_ms": 45},
+    ]}
+    did = ok(client.post(path + "/demos", headers=headers(admin), json=demo), 201)["id"]
+    run = base + f"/demos/{did}/ejecutar"
+    with socket(client, vehicle, ticket(client, buyer, vehicle)) as ws:
+        assert ws.receive_json()["tipo_evento"] == "estado_actual"
+        ok(client.post(run, headers=headers(buyer)), 202)
+        assert ws.receive_json()["tipo_evento"] == "demo_inicio"
+        assert ws.receive_json()["codigo"] == 1
+        ok(client.put(path, headers=headers(admin), json=set_enabled(data, 2, False)))
+        client.portal.call(resume.set)
+        assert ws.receive_json()["tipo_evento"] == "demo_error"
+    assert [call.args[0]["codigo"] for call in device.send_json.await_args_list
+            if call.args[0]["tipo_evento"] == "demo_movimiento"] == [1]
+
+
+def test_buyer_flags_leave_logical_exhibit_and_guest_session_unchanged(sold_forklift):
+    client, _, admin, buyer, _, _, data, mid, vehicle, device = sold_forklift
+    data = {**data, "capacidades": [dict(cap, invitado=cap["codigo"] == 1) for cap in data["capacidades"]]}
+    ok(client.put(f"{P}/modelos/{mid}", headers=headers(admin), json=data))
+    exhibit = new_unit(client, admin, mid, data["sku"] + "-exhibit", "exhibicion")
+    guest = ok(client.post(f"{P}/invitados/{exhibit}"), 201)
+    base = f"{P}/vehiculos/{exhibit}"
+    commands = command_ids(client, base, guest)
+    assert set(commands) == {0, 1}
+    ok(client.put(f"{P}/modelos/{mid}", headers=headers(admin), json=set_enabled(data, 1, False)))
+    assert command_ids(client, base, guest) == commands
+    assert 1 not in command_ids(client, f"{P}/vehiculos/{vehicle}", buyer)
+    assert ok(send(client, base, guest, commands[1]))["codigo"] == 1
+    assert ok(client.get(base + "/estado", headers=headers(guest))) is None
+    assert ok(client.get(base + "/historial", headers=headers(guest))) == []
+    assert ok(client.get(base + "/demos", headers=headers(guest))) == []
+    assert client.get(f"{P}/vehiculos/{vehicle}", headers=headers(guest)).status_code == 404
+    assert send(client, f"{P}/vehiculos/{vehicle}", guest, commands[1]).status_code == 404
+    device.send_json.assert_not_called()
 
 
 def test_guests_exclusivity_expiration_and_cleanup(platform):

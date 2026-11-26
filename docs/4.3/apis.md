@@ -77,6 +77,10 @@ Inventario HTTP por modo de ejecución. La restauración 4.2 es un laboratorio h
 | POST | /plataforma/vehiculos/{vehicle}/demos/{demo}/cancelar | Cancel Demo | HTTPBearer | — | 200 DemoExecutionResponse |
 | POST | /plataforma/vehiculos/{vehicle}/ticket | New Ticket | HTTPBearer | — | 201 ver OpenAPI |
 
+En `PUT /plataforma/modelos/{model}`, cada capacidad existente conserva su `codigo` y `nombre`. `habilitada` controla el acceso del comprador e `invitado` el de una exhibición reservada. El PUT exitoso devuelve `200 {"id": model}` y el GET de modelos devuelve los indicadores guardados.
+
+Para el comprador, `GET /plataforma/vehiculos/{vehicle}/despacho` incluye `revision_comandos` para detectar cambios en el catálogo efectivo. El POST de movimiento recibe `id_comando`, el identificador de la fila de la unidad. Un comando fuera del catálogo efectivo devuelve 404. Una secuencia incompatible devuelve 409. Si DEMO_ORIGINAL está habilitado, su solicitud devuelve 409 cuando el enlace o el resto del catálogo impiden iniciarla.
+
 ## Canales WebSocket 4.3
 
 - Navegador en `/plataforma/ws/vehiculos/{vehicle}` con ticket de un solo uso y validación de origen.

@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from pymysql.err import IntegrityError
 
-from .models import Access, Client, Id, Model, NewUnit, Transfer, Unit
+from .models import Access, Capability, Client, Id, Model, NewUnit, Transfer, Unit
 from .security import (Admin, Database, GUEST_CODES, PASSWORDS, all_rows, audit,
                        conflict, identity, login_email, missing, one, unit)
 
@@ -74,7 +74,7 @@ def client_access(client: Id, data: Access, actor: Admin, db: Database):
 
 
 def capabilities(cursor, model, *, lock=False):
-    return all_rows(cursor, "SELECT codigo,nombre,invitado FROM iot_capacidad WHERE modelo=%s ORDER BY codigo"
+    return all_rows(cursor, "SELECT codigo,nombre,invitado,habilitada FROM iot_capacidad WHERE modelo=%s ORDER BY codigo"
                     + (" FOR UPDATE" if lock else ""), (model,))
 
 
@@ -83,48 +83,58 @@ def models(actor: Admin, db: Database, despues: int = 0):
     with db.transaction(read_only=True) as connection, connection.cursor() as cursor:
         rows = all_rows(cursor, "SELECT * FROM iot_modelo WHERE id>%s ORDER BY id LIMIT 100", (despues,))
         for row in rows:
-            row["capacidades"] = capabilities(cursor, row["id"])
+            row["capacidades"] = [Capability(**cap) for cap in capabilities(cursor, row["id"])]
         return rows
 
 
-def save_model(cursor, data, model=None):
-    caps = {item.codigo: (item.nombre, item.invitado) for item in data.capacidades}
-    if (len(caps) != len(data.capacidades) or len({name.casefold() for name, _ in caps.values()}) != len(caps)
-            or caps.get(0, ("", False))[0] != "DETENER"
-            or any(guest and code not in GUEST_CODES for code, (_, guest) in caps.items())):
+def save_model(cursor, data, model=None, *, pending_original=()):
+    caps = {item.codigo: item for item in data.capacidades}
+    stop = caps.get(0)
+    if (len(caps) != len(data.capacidades) or len({cap.nombre.casefold() for cap in caps.values()}) != len(caps)
+            or not stop or stop.nombre != "DETENER"
+            or any(cap.invitado and cap.codigo not in GUEST_CODES for cap in caps.values())):
         raise HTTPException(422, "Capacidades duplicadas, DETENER ausente o comando no autorizado para invitados.")
+    if not stop.habilitada:
+        raise HTTPException(422, "DETENER debe permanecer habilitado.")
     fields = (data.sku, data.nombre, data.descripcion, data.publico, data.activo)
+    enabled = {code: cap.habilitada for code, cap in caps.items()}
     if model is None:
         execute(cursor, "INSERT INTO iot_modelo(sku,nombre,descripcion,publico,activo) VALUES(%s,%s,%s,%s,%s)", fields)
         model = cursor.lastrowid
     else:
         if not one(cursor, "SELECT id FROM iot_modelo WHERE id=%s FOR UPDATE", (model,)):
             raise missing()
-        previous = {row["codigo"]: (row["nombre"], bool(row["invitado"]))
-                    for row in capabilities(cursor, model, lock=True)}
-        same_catalog = {code: name for code, (name, _) in previous.items()} == {
-            code: name for code, (name, _) in caps.items()
+        previous = {row["codigo"]: row for row in capabilities(cursor, model, lock=True)}
+        same_catalog = {code: row["nombre"] for code, row in previous.items()} == {
+            code: cap.nombre for code, cap in caps.items()
         }
         if not same_catalog and (
             one(cursor, "SELECT 1 FROM iot_unidad WHERE modelo=%s LIMIT 1 FOR UPDATE", (model,))
             or one(cursor, "SELECT 1 FROM iot_demo WHERE modelo=%s LIMIT 1 FOR UPDATE", (model,))
         ):
             raise conflict("Las capacidades del modelo ya tienen referencias.")
+        # Una versión anterior del portal puede omitir el nuevo indicador al editar invitado.
+        for code, cap in caps.items():
+            if code in previous and "habilitada" not in cap.model_fields_set:
+                enabled[code] = bool(previous[code]["habilitada"])
+        if pending_original and not all(enabled.values()) and one(cursor, """
+            SELECT 1 FROM iot_unidad WHERE modelo=%s AND vehiculo IN %s LIMIT 1
+        """, (model, pending_original)):
+            raise conflict("Interrumpe la DEMO original con CLAXON antes de deshabilitar comandos del modelo.")
         if not data.activo and one(cursor, "SELECT 1 FROM iot_unidad WHERE modelo=%s AND estado<>'baja' LIMIT 1", (model,)):
             raise conflict("El modelo aún tiene unidades activas.")
         if not data.publico and one(cursor, "SELECT 1 FROM iot_unidad WHERE modelo=%s AND estado='exhibicion' LIMIT 1", (model,)):
             raise conflict("Retira las unidades de exhibición primero.")
         execute(cursor, "UPDATE iot_modelo SET sku=%s,nombre=%s,descripcion=%s,publico=%s,activo=%s WHERE id=%s", (*fields, model))
         if same_catalog:
-            changed_permissions = [(guest, model, code) for code, (_, guest) in caps.items()
-                                   if guest != previous[code][1]]
-            if changed_permissions:
-                cursor.executemany("UPDATE iot_capacidad SET invitado=%s WHERE modelo=%s AND codigo=%s",
-                                   changed_permissions)
+            cursor.executemany("UPDATE iot_capacidad SET invitado=%s,habilitada=%s WHERE modelo=%s AND codigo=%s",
+                               [(cap.invitado, enabled[code], model, code) for code, cap in caps.items()
+                                if (cap.invitado, enabled[code]) !=
+                                (previous[code]["invitado"], previous[code]["habilitada"])])
             return model
         cursor.execute("DELETE FROM iot_capacidad WHERE modelo=%s", (model,))
-    cursor.executemany("INSERT INTO iot_capacidad(modelo,codigo,nombre,invitado) VALUES(%s,%s,%s,%s)",
-                       [(model, code, name, guest) for code, (name, guest) in caps.items()])
+    cursor.executemany("INSERT INTO iot_capacidad(modelo,codigo,nombre,invitado,habilitada) VALUES(%s,%s,%s,%s,%s)",
+                       [(model, code, cap.nombre, cap.invitado, enabled[code]) for code, cap in caps.items()])
     return model
 
 
@@ -137,9 +147,17 @@ def add_model(data: Model, actor: Admin, db: Database):
 
 
 @router.put("/modelos/{model}")
-def update_model(model: Id, data: Model, actor: Admin, db: Database):
+async def update_model(model: Id, data: Model, actor: Admin, db: Database, request: Request):
+    app = request.app.state
+    # La escritura no puede adelantarse a un envío directo ni a un paso ya autorizado.
+    async with app.platform_lock, app.demo_step_lock:
+        return await run_in_threadpool(write_model, db, actor, model, data,
+                                       tuple(app.websocket_manager.original_pending))
+
+
+def write_model(db, actor, model, data, pending_original):
     with admin_transaction(db, actor) as cursor:
-        save_model(cursor, data, model)
+        save_model(cursor, data, model, pending_original=pending_original)
         audit(cursor, "modelo_actualizado", user=actor.user)
     return {"id": model}
 

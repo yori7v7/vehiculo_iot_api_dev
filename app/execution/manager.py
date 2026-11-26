@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
@@ -41,9 +42,11 @@ class DemoExecutionManager:
         websocket_manager: WebSocketManager,
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        step_lock: asyncio.Lock | None = None,
     ) -> None:
         self._websocket = websocket_manager
         self._sleep = sleep
+        self._step_lock = step_lock if step_lock is not None else nullcontext()
         self._runs: dict[int, _Execution] = {}
         self._lock = asyncio.Lock()
         self._closing = False
@@ -175,20 +178,21 @@ class DemoExecutionManager:
             await self._until_stopped(run, self._emit(run, "demo_inicio"))
             assert run.plan is not None
             for movement in run.plan.movimientos:
-                if run.stop.is_set():
-                    raise DemoExecutionCancelled()
-                state = await self._database_call(
-                    run, run.service.apply_step, run.plan, movement, should_cancel=run.stop.is_set
-                )
-                if run.stop.is_set():
-                    raise DemoExecutionCancelled()
-                await self._until_stopped(run, self._emit(
-                    run, "demo_movimiento", id_demo_movimiento=movement.id_demo_movimiento,
-                    id_comando=state.id_comando, comando=state.comando, codigo=state.codigo,
-                    orden=movement.orden, duracion_ms=movement.duracion_ms,
-                    pausa_ms=movement.pausa_ms, conectado=state.conectado,
-                    timestamp=state.fecha_actualizacion,
-                ))
+                async with self._step_lock:
+                    if run.stop.is_set():
+                        raise DemoExecutionCancelled()
+                    state = await self._database_call(
+                        run, run.service.apply_step, run.plan, movement, should_cancel=run.stop.is_set
+                    )
+                    if run.stop.is_set():
+                        raise DemoExecutionCancelled()
+                    await self._until_stopped(run, self._emit(
+                        run, "demo_movimiento", id_demo_movimiento=movement.id_demo_movimiento,
+                        id_comando=state.id_comando, comando=state.comando, codigo=state.codigo,
+                        orden=movement.orden, duracion_ms=movement.duracion_ms,
+                        pausa_ms=movement.pausa_ms, conectado=state.conectado,
+                        timestamp=state.fecha_actualizacion,
+                    ))
                 await self._until_stopped(run, self._sleep(movement.duracion_ms / 1000))
                 await self._until_stopped(run, self._sleep(movement.pausa_ms / 1000))
             if run.stop.is_set():
