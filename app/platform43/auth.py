@@ -52,6 +52,10 @@ async def logout(actor: Actor, db: Database, request: Request):
     state = request.app.state
     async with state.platform_lock:
         await run_in_threadpool(revoke_session, actor, db)
+        channel = state.websocket_manager.physical
+        async with channel.lease_lock:
+            if channel.lease and channel.lease[0] == actor.key:
+                await channel.revoke()
         if actor.vehicle:
             await cleanup(state, db)
 

@@ -1,9 +1,14 @@
 """Contratos de control y monitoreo de 4.2 detrás de autorización por unidad."""
-from fastapi import APIRouter, Request
+import logging
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Request, Response
+from pydantic import Field, StrictInt
 from starlette.concurrency import run_in_threadpool
 
 from app.database.procedures import StoredProcedureExecutor
 from app.models.commands import CommandResponse
+from app.models.common import RequestModel
 from app.models.demo_execution import DemoExecutionResponse
 from app.models.demos import DemoResponse, DemoMovementResponse
 from app.models.history import HistoryResponse
@@ -13,12 +18,57 @@ from app.models.vehicles import VehicleResponse
 from app.repositories.state import StateRepository
 from app.repositories.vehicles import VehicleRepository
 from app.websocket.publisher import MovementEventPublisher
+from app.websocket.events import MovementEvent
 from .capabilities import command_catalog, permits_original
 from .demos import AuthorizedDemo, demo_entry, descriptions, operational_steps
 from .models import Id
+from .physical_e import DIRECTIONS, Q6_PULSE_MS, VEHICLE, duration
 from .security import Actor, Database, all_rows, audit, authorized_unit, conflict, missing
 
 router = APIRouter(prefix="/plataforma", tags=["4.3 Control y monitoreo"])
+logger = logging.getLogger(__name__)
+
+ControlToken = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+
+class LeaseRequest(RequestModel):
+    permiso_control: ControlToken | None = None
+
+
+class PhysicalMovementRequest(MovementRequest):
+    permiso_control: ControlToken | None = None
+    duracion_ms: Annotated[StrictInt, Field(ge=0, le=10000)] | None = None
+    modalidad: Literal["manual", "gestos", "sensores", "voz"] | None = None
+
+
+def check_buyer(db, key, vehicle):
+    with db.transaction(read_only=True) as connection, connection.cursor() as cursor:
+        actor, row = authorized_unit(cursor, key, vehicle)
+        if actor.role != "usuario" or not row["activo"] or not row["modelo_activo"]:
+            raise missing()
+        return (row["version"], tuple(sorted(command["id_comando"] for command in
+                                             command_catalog(cursor, row, actor.role).values())))
+
+
+@router.post("/vehiculos/{vehicle}/armado")
+async def arm(vehicle: Id, data: LeaseRequest, actor: Actor, db: Database, request: Request):
+    ws = request.app.state.websocket_manager
+    if vehicle != VEHICLE:
+        raise missing()
+    revision = await run_in_threadpool(check_buyer, db, actor.key, vehicle)
+    if (not ws.dispatch or actor.key not in ws.controllers
+            or not (token := await ws.physical.claim(actor.key, data.permiso_control, revision))):
+        raise conflict("El dispositivo o el turno físico no están disponibles.")
+    return {"permiso_control": token}
+
+
+@router.delete("/vehiculos/{vehicle}/armado", status_code=204)
+async def disarm(vehicle: Id, data: LeaseRequest, actor: Actor, db: Database, request: Request):
+    if vehicle != VEHICLE:
+        raise missing()
+    await run_in_threadpool(check_buyer, db, actor.key, vehicle)
+    await request.app.state.websocket_manager.physical.release(actor.key, data.permiso_control)
+    return Response(status_code=204)
 
 
 def allowed_command(cursor, key, vehicle, command_id, *, lock=False, check_original=True):
@@ -71,9 +121,14 @@ def get_commands(vehicle: Id, actor: Actor, db: Database, request: Request):
         if not (row["activo"] and row["modelo_activo"]):
             return []
         commands = command_catalog(cursor, row, current.role)
-        ready = request.app.state.websocket_manager.dispatch_status(vehicle)["demo_original"]
-        original_ready = ready and permits_original(commands)
+        status = request.app.state.websocket_manager.dispatch_status(vehicle)
+        original_ready = original_available(vehicle, status, commands)
         return [command for code, command in commands.items() if code != 64 or original_ready]
+
+
+def original_available(vehicle, status, commands):
+    return permits_original(commands) and (status["demo_original"] or
+                                            (vehicle == VEHICLE and status["estado"] == "inhibido"))
 
 
 @router.get("/vehiculos/{vehicle}/despacho")
@@ -85,10 +140,12 @@ def dispatch_status(vehicle: Id, actor: Actor, db: Database, request: Request):
             current.role == "usuario" and row["activo"] and row["modelo_activo"]
         ) else {}
         status["demo_original"] = status["demo_original"] and permits_original(commands)
+        status["demo_original_logica"] = vehicle == VEHICLE and status["estado"] == "inhibido" and permits_original(commands)
         if current.role == "usuario":
+            original_ready = original_available(vehicle, status, commands)
             status["revision_comandos"] = ",".join(
                 str(command["id_comando"]) for code, command in commands.items()
-                if code != 64 or status["demo_original"]
+                if code != 64 or original_ready
             )
     return status
 
@@ -139,20 +196,51 @@ def save_movement(db, key, vehicle, command_id, demos_active):
 
 
 @router.post("/vehiculos/{vehicle}/movimientos", response_model=MovementResponse)
-async def move(vehicle: Id, data: MovementRequest, actor: Actor, db: Database, request: Request):
+async def move(vehicle: Id, data: PhysicalMovementRequest, actor: Actor, db: Database, request: Request):
     app = request.app.state
+    physical = app.websocket_manager.physical
+    physical_mode = vehicle == VEHICLE and app.websocket_manager.dispatch
+    def authorized():
+        return physical.owns(actor.key, data.permiso_control)
+    if physical_mode and authorized() and (await run_in_threadpool(command_code, db, actor.key, vehicle, data.id_comando)) == 0:
+        await physical.emit("s")
     async with app.platform_lock:
         code = await run_in_threadpool(command_code, db, actor.key, vehicle, data.id_comando)
         dispatch = app.websocket_manager.dispatch_status(vehicle)
+        hold = None
+        if physical_mode:
+            if code != 0 and not authorized():
+                raise conflict("Se requiere un turno físico vigente.")
+            hold = duration(code, data.duracion_ms, data.modalidad, allow_original=dispatch["demo_original"])
+            if hold is None:
+                raise conflict("La orden o su duración quedan fuera del control físico autorizado.")
+        elif code in DIRECTIONS and data.duracion_ms is not None:
+            hold = duration(code, data.duracion_ms, data.modalidad)
+            if hold is None:
+                raise conflict("La duración queda fuera del límite de la modalidad.")
         if dispatch["demo_original_pendiente"] and code not in (0, 128):
-            raise conflict("Interrumpe la DEMO original con CLAXON. DETENER sólo libera las salidas.")
+            raise conflict("Espera el fin de la DEMO original o solicita su cancelación.")
         if code == 64 and not dispatch["demo_original"]:
-            raise conflict("DEMO original requiere despacho autorizado y firmware compatible conectado.")
+            if vehicle != VEHICLE or app.websocket_manager.dispatch or data.duracion_ms not in (None, Q6_PULSE_MS):
+                raise conflict("DEMO original requiere despacho autorizado y firmware compatible conectado.")
+            hold = Q6_PULSE_MS
         if code == 0 and app.demo_execution_manager.is_active(vehicle):
             await app.demo_execution_manager.cancel_vehicle(vehicle)
         response = await run_in_threadpool(save_movement, db, actor.key, vehicle, data.id_comando,
                                            app.demo_execution_manager.is_active(vehicle))
-        await MovementEventPublisher(app.websocket_manager).publish(response)
+        if physical_mode:
+            event = MovementEvent.from_movement(response).model_dump(mode="json")
+            event.update(duracion_ms=hold, _authorized=authorized)
+            await app.websocket_manager.broadcast(vehicle, event)
+        elif hold is not None:
+            event = MovementEvent.from_movement(response).model_dump(mode="json")
+            event["duracion_ms"] = hold
+            try:
+                await app.websocket_manager.broadcast(vehicle, event)
+            except Exception:
+                logger.warning("No fue posible notificar por WebSocket la orden registrada.")
+        else:
+            await MovementEventPublisher(app.websocket_manager).publish(response)
         return response
 
 
@@ -188,12 +276,26 @@ def verify_demo(db, actor, vehicle, demo, action, original_pending=False):
 
 
 @router.post("/vehiculos/{vehicle}/demos/{demo}/ejecutar", response_model=DemoExecutionResponse, status_code=202)
-async def start_demo(vehicle: Id, demo: Id, actor: Actor, db: Database, request: Request):
+async def start_demo(vehicle: Id, demo: Id, actor: Actor, db: Database, request: Request,
+                     data: LeaseRequest | None = None):
     app = request.app.state
     async with app.platform_lock:
         pending = app.websocket_manager.dispatch_status(vehicle)["demo_original_pendiente"]
         await run_in_threadpool(verify_demo, db, actor, vehicle, demo, "demo_inicio", pending)
-        return await app.demo_execution_manager.start(vehicle, demo, AuthorizedDemo(db, actor))
+        physical = app.websocket_manager.physical
+        if vehicle != VEHICLE or not app.websocket_manager.dispatch:
+            return await app.demo_execution_manager.start(vehicle, demo, AuthorizedDemo(db, actor))
+        proof = (actor.key, data.permiso_control if data else None)
+        if not physical.owns(*proof):
+            raise conflict("Se requiere un turno físico vigente.")
+        if app.demo_execution_manager.is_active(vehicle):
+            raise conflict("Ya existe una DEMO activa o el servicio se está cerrando.")
+        physical.demo_lease = (*proof, demo)
+        try:
+            return await app.demo_execution_manager.start(vehicle, demo, AuthorizedDemo(db, actor, lambda: physical.owns(*proof)))
+        except BaseException:
+            physical.demo_lease = None
+            raise
 
 
 @router.post("/vehiculos/{vehicle}/demos/{demo}/cancelar", response_model=DemoExecutionResponse)

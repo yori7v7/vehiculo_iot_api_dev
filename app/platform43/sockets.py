@@ -1,7 +1,9 @@
 """WSS de navegador con ticket de un uso y canal de dispositivo independiente."""
 import asyncio
 import logging
+from datetime import UTC, datetime
 from hmac import compare_digest
+from pathlib import Path
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -14,11 +16,13 @@ from app.websocket.events import InitialStateEvent
 from app.websocket.manager import WebSocketManager
 from .models import Id
 from .operations import state
+from .physical_e import AUXILIARY, PROTOCOL, Q6_PROTOCOL, VEHICLE, PhysicalChannel, Peer
 from .security import Actor, Database, authorized_unit, digest, missing, one, unit
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/plataforma", tags=["4.3 WebSocket"])
 ORIGINAL_PROTOCOL = "q6-q7-v1"
+ORIGINAL_APPROVAL = Path(r"C:\ProgramData\VehiculoIoT\Cutover43\dispatch.q6.verified")
 
 
 @router.post("/vehiculos/{vehicle}/ticket", status_code=201)
@@ -96,6 +100,8 @@ async def browser(socket: WebSocket, vehicle: Id, db: Database):
         actor, version = await run_in_threadpool(consume, db, protocol[1], vehicle)
         sub = Subscription(socket, db, vehicle, actor, version)
         await app.websocket_manager.connect(vehicle, sub, lambda: run_in_threadpool(sub.check, initial=True))
+        if vehicle == VEHICLE:
+            app.websocket_manager.controllers.setdefault(actor.key, set()).add(sub)
         await maintain(socket, sub.check)
     except asyncio.CancelledError:
         pass
@@ -110,6 +116,8 @@ async def browser(socket: WebSocket, vehicle: Id, db: Database):
         if sub:
             with CancelScope(shield=True):
                 await app.websocket_manager.disconnect(vehicle, sub, close=False)
+                if vehicle == VEHICLE:
+                    await app.websocket_manager.controller_lost(sub.actor.key, sub)
 
 
 def verify_device(db, vehicle, key):
@@ -130,8 +138,38 @@ class PlatformEvents(WebSocketManager):
         self.devices = {}
         self.device_lock = asyncio.Lock()
         self.original_pending = set()
+        self.original_verified = dispatch and ORIGINAL_APPROVAL.is_file()
+        self.physical = PhysicalChannel(self.report_physical)
+        self.controllers = {}
+
+    async def controller_lost(self, actor, sub):
+        slots = self.controllers.get(actor)
+        if slots is None:
+            return
+        slots.discard(sub)
+        if slots:
+            return
+        self.controllers.pop(actor, None)
+        async with self.physical.lease_lock:
+            if self.physical.lease and self.physical.lease[0] == actor and actor not in self.controllers:
+                await self.physical.revoke()
+
+    async def report_physical(self, phase, frame):
+        await super().broadcast(VEHICLE, {
+            "tipo_evento": phase, "id_evento": uuid4().hex, "id_vehiculo": VEHICLE,
+            "id_movimiento": frame.event, "codigo": frame.code, "duracion_ms": frame.millis,
+            "timestamp": datetime.now(UTC).isoformat(),
+        })
 
     def dispatch_status(self, vehicle):
+        if vehicle == VEHICLE:
+            ready = self.physical.ready()
+            peer = self.physical.peer
+            return {"estado": ("inhibido" if not self.dispatch else
+                               "disponible_con_ack" if ready else "sin_dispositivo"),
+                    "protocolo_dispositivo": PROTOCOL, "dispositivo_listo": ready,
+                    "demo_original": bool(self.original_verified and ready and peer and peer.original),
+                    "demo_original_pendiente": bool(peer and peer.original_active())}
         device = self.devices.get(vehicle)
         return {
             "estado": "inhibido" if not self.dispatch else "sin_dispositivo" if device is None else "disponible_sin_ack",
@@ -142,6 +180,26 @@ class PlatformEvents(WebSocketManager):
     async def to_device(self, vehicle, event, should_send=None):
         if not self.dispatch:
             return "inhibido"
+        if vehicle == VEHICLE:
+            if should_send is not None and not should_send():
+                return "cancelado"
+            kind, code = event["tipo_evento"], event.get("codigo")
+            if kind in ("demo_fin", "demo_cancelada", "demo_error"):
+                await self.physical.emit("s")
+                self.physical.demo_lease = None
+            elif kind in ("movimiento", "demo_movimiento") and (code == 0 or self.physical.valid_lease()):
+                if code == 64 and (kind != "movimiento" or not self.dispatch_status(vehicle)["demo_original"]):
+                    return "inhibido"
+                def allowed():
+                    if kind == "demo_movimiento":
+                        demo = self.physical.demo_lease
+                        return bool(demo and demo[2] == event["id_demo"] and self.physical.owns(*demo[:2]))
+                    return code == 0 or authorized()
+                authorized = event.get("_authorized", lambda: False)
+                millis = min(event["duracion_ms"], 300) if code in AUXILIARY else event["duracion_ms"]
+                await self.physical.emit("d" if kind == "demo_movimiento" else "m",
+                                         code, millis, event["id_evento"], allowed)
+            return "canal_firmado"
         kind, code = event.get("tipo_evento"), event.get("codigo")
         async with self.device_lock:
             device = self.devices.get(vehicle)
@@ -173,15 +231,25 @@ class PlatformEvents(WebSocketManager):
             return "enviado_sin_ack"
 
     async def stop_device(self, vehicle):
+        if vehicle == VEHICLE:
+            await self.physical.revoke()
+            return "inhibido" if not self.dispatch else "canal_firmado"
         return await self.to_device(vehicle, {
             "tipo_evento": "demo_cancelada", "id_vehiculo": vehicle, "id_evento": uuid4().hex,
         })
 
     async def broadcast(self, vehicle_id, event, *, should_send=None):
+        if vehicle_id == VEHICLE and self.dispatch:
+            visible = {key: value for key, value in event.items() if key != "_authorized"}
+            await super().broadcast(vehicle_id, {**visible, "fisico": True}, should_send=should_send)
+            await self.to_device(vehicle_id, event, should_send)
+            return
         await self.to_device(vehicle_id, event, should_send)
         await super().broadcast(vehicle_id, event, should_send=should_send)
 
     async def close_all(self):
+        if self.physical.peer:
+            await self.physical.disconnect(self.physical.peer)
         async with self.device_lock:
             devices = tuple(self.devices.values())
             self.devices.clear()
@@ -203,6 +271,26 @@ async def device(socket: WebSocket, vehicle: Id, db: Database):
         verify_device(db, vehicle, key)
 
     events = app.websocket_manager
+    if vehicle == VEHICLE:
+        if socket.headers.getlist("x-iot-device") != [PROTOCOL] or not credentials[0].isascii():
+            await socket.close(code=1008)
+            return
+        peer = Peer(socket, credentials[0][7:].encode("ascii"), validate,
+                    original=socket.headers.getlist("x-iot-demo") == [Q6_PROTOCOL])
+        try:
+            await run_in_threadpool(validate)
+            async with events.device_lock:
+                if events.physical.peer is not None:
+                    await socket.close(code=1008)
+                    return
+                await socket.accept()
+                events.physical.peer = peer
+            await events.physical.maintain(peer, lambda: events.dispatch)
+        except (ValueError, OSError, TimeoutError, HTTPException, DatabaseError, WebSocketDisconnect, RuntimeError):
+            logger.info("Canal firmado del montacargas cerrado.")
+        finally:
+            await events.physical.disconnect(peer)
+        return
     accepted = False
     try:
         await run_in_threadpool(validate)

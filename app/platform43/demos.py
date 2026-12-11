@@ -144,12 +144,15 @@ def private_edit(vehicle: Id, demo: Id, data: Demo, actor: Actor, db: Database):
 
 class AuthorizedDemo:
     """Adaptador del ejecutor de 4.2 con revalidación de cada paso."""
-    def __init__(self, db, actor):
+    def __init__(self, db, actor, lease_valid=lambda: True):
         self.db = db
         self.actor = actor
         self.version = None
+        self.lease_valid = lease_valid
 
     def prepare(self, vehicle, demo):
+        if not self.lease_valid():
+            raise DemoExecutionCancelled()
         with self.db.transaction(read_only=True) as connection, connection.cursor() as cursor:
             actor, row = authorized_unit(cursor, self.actor.key, vehicle)
             if not row["activo"] or not row["modelo_activo"]:
@@ -173,11 +176,11 @@ class AuthorizedDemo:
             demo_entry(cursor, row, actor, plan.demo.id_demo)
             if movement.model_dump() not in operational_steps(cursor, row, plan.demo.id_demo):
                 raise conflict("La secuencia cambió durante la ejecución.")
-            if should_cancel():
+            if should_cancel() or not self.lease_valid():
                 raise DemoExecutionCancelled()
             repository = StateRepository(StoredProcedureExecutor(connection))
             repository.update(vehicle, movement.id_comando, False)
             state = repository.get(vehicle)
-            if should_cancel():
+            if should_cancel() or not self.lease_valid():
                 raise DemoExecutionCancelled()
             return state

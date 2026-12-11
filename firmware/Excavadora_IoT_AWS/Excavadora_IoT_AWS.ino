@@ -12,6 +12,12 @@ static_assert(sizeof(IOT43_AP_PASSWORD) >= 9 && sizeof(IOT43_AP_PASSWORD) <= 64,
 #error "La compilacion 4.3 requiere Platform43Secrets.h aprovisionado."
 #endif
 
+#ifdef IOT43_PHASE_E
+static_assert(IOT43_DEVICE_ID == 1, "El candidato E corresponde a la unidad RC-IOT-001.");
+#include "PhaseEControl.h"
+PhaseEControl controlE;
+#endif
+
 // =====================================================
 // CONFIGURACION GENERAL
 // =====================================================
@@ -45,7 +51,9 @@ const uint16_t AWS_PORT = 443;
 #define IOT43_TEXT(x) IOT43_TEXT_INNER(x)
 const char* AWS_WS_PATH = "/plataforma/ws/dispositivos/" IOT43_TEXT(IOT43_DEVICE_ID);
 const char* IOT43_AUTH_HEADER = "Authorization: Bearer " IOT43_DEVICE_TOKEN
-#ifdef IOT43_ENABLE_PHYSICAL_DEMO
+#if defined(IOT43_PHASE_E)
+  "\r\nX-IoT-Device: iot43-e1\r\nX-IoT-Demo: q6-claxon-v1"
+#elif defined(IOT43_ENABLE_PHYSICAL_DEMO)
   "\r\nX-IoT-Demo: q6-q7-v1"
 #endif
   ;
@@ -925,6 +933,9 @@ private:
   void manejarEvento(WStype_t tipo, uint8_t* payload, size_t longitud) {
     switch (tipo) {
       case WStype_DISCONNECTED:
+#ifdef IOT43_PHASE_E
+        controlE.disconnected();
+#endif
         websocketConectado = false;
         demoActiva = false;
         pasoDemoActivo = false;
@@ -938,6 +949,9 @@ private:
         break;
 
       case WStype_CONNECTED:
+#ifdef IOT43_PHASE_E
+        controlE.disconnected();
+#endif
 #ifdef IOT43_DEVICE_ID
         finalizarDemoLocal();
 #endif
@@ -955,6 +969,12 @@ private:
         break;
 
       case WStype_TEXT:
+#ifdef IOT43_PHASE_E
+        if (!controlE.receive(webSocket, payload, longitud)) {
+          controlE.disconnected();
+          webSocket.disconnect();
+        }
+#else
         Serial.println();
         Serial.println("========================================");
         Serial.println("       EVENTO RECIBIDO DESDE AWS");
@@ -964,6 +984,7 @@ private:
         Serial.println();
         Serial.println("========================================");
         procesarJSON(payload, longitud);
+#endif
         break;
 
       case WStype_PING:
@@ -971,6 +992,9 @@ private:
         break;
 
       case WStype_ERROR:
+#ifdef IOT43_PHASE_E
+        controlE.disconnected();
+#endif
         Serial.println("[AWS] Error WebSocket/TLS: parada segura.");
         websocketConectado = false;
         demoActiva = false;
@@ -1023,6 +1047,9 @@ public:
 
   void actualizar(bool wifiConectado) {
     if (!wifiConectado) {
+#ifdef IOT43_PHASE_E
+      controlE.disconnected();
+#endif
       demoActiva = false;
       pasoDemoActivo = false;
 
@@ -1071,12 +1098,21 @@ void procesarSerial() {
   }
 
   if (comando == 'R') {
+#ifdef IOT43_PHASE_E
+    controlE.localStop();
+    if (PhaseEOutput::demoState != PhaseEOutput::DemoState::idle) return;
+#endif
     grua.paradaSeguridad();
     gestorWiFi.borrarCredencialesYReiniciar(
       "Comando R desde Monitor Serie"
     );
     return;
   }
+
+#ifdef IOT43_PHASE_E
+  if (comando == '0') controlE.localStop();
+  return;
+#endif
 
 #ifdef IOT43_DEVICE_ID
   if (clienteAWS.conectado()) {
@@ -1089,6 +1125,9 @@ void procesarSerial() {
 
 void setup() {
   Serial.begin(115200);
+#ifdef IOT43_PHASE_E
+  PhaseEOutput::begin();
+#endif
   delay(100);
 
   Serial.println();
@@ -1097,7 +1136,9 @@ void setup() {
   Serial.println("       EXCAVADORA IoT - AWS");
   Serial.println("========================================");
 
+#ifndef IOT43_PHASE_E
   grua.iniciar();
+#endif
   gestorWiFi.iniciar();
 
   Serial.println();
