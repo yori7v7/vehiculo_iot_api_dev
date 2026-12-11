@@ -17,7 +17,7 @@ from app.websocket.events import InitialStateEvent
 from app.websocket.manager import WebSocketManager
 from .models import Id
 from .operations import check_buyer, state
-from .physical_e import AUXILIARY, PROTOCOL, Q6_PROTOCOL, VEHICLE, PhysicalChannel, Peer
+from .physical_e import AUXILIARY, DEVICE_AUTH_S, PROTOCOL, Q6_PROTOCOL, VEHICLE, PhysicalChannel, Peer
 from .security import Actor, Database, authorized_unit, digest, missing, one, unit
 
 logger = logging.getLogger(__name__)
@@ -147,6 +147,7 @@ async def maintain_buyer(sub, events):
                 return
             started = time.monotonic()
             result = "revocado"
+            reason = "dispatch_inhibited"
             token = None
             if events.dispatch:
                 try:
@@ -154,18 +155,28 @@ async def maintain_buyer(sub, events):
                     if not acquiring or revision[0] == sub.version:
                         token = await channel.claim(sub.actor.key, provided, revision, connection=sub,
                                                     verified_at=started, acquire_id=attempt)
+                        if acquiring:
+                            reason = channel.lease_status()
+                        else:
+                            reason = channel.owner_status(sub.actor.key, provided)
+                        if reason == "ok" and not token:
+                            reason = "claim_refused"
+                    else:
+                        reason = "revision_changed"
                 except DatabaseError:
                     result = "temporal"
+                    reason = "buyer_database_error"
                 except HTTPException:
                     result = "revocado"
+                    reason = "buyer_access_denied"
             if token:
                 result = "ok"
                 if acquiring:
                     acquired.set()
             elapsed = int((time.monotonic() - started) * 1000)
             if acquiring or not token or elapsed >= 500:
-                logger.warning("physical_turn transport=wss operation=%s result=%s elapsed_ms=%d intento=%d",
-                               "acquire" if acquiring else "renew", result, elapsed, attempt)
+                logger.warning("physical_turn transport=wss operation=%s result=%s reason=%s elapsed_ms=%d intento=%d",
+                               "acquire" if acquiring else "renew", result, reason, elapsed, attempt)
             await sub.socket.send_json({"tipo_evento": "turno_fisico", "id_vehiculo": sub.vehicle,
                                         "intento": attempt, "resultado": result, "permiso_control": token,
                                         "vigencia_ms": channel.remaining_ms() if token else 0,
@@ -224,6 +235,7 @@ def verify_device(db, vehicle, key):
         if not (row["activo"] and row["modelo_activo"] and row["dispositivo"]
                 and compare_digest(row["dispositivo"], key)):
             raise missing()
+        return time.monotonic()
 
 
 class PlatformEvents(WebSocketManager):
@@ -366,7 +378,7 @@ async def device(socket: WebSocket, vehicle: Id, db: Database):
     key = digest(credentials[0][7:])
 
     def validate():
-        verify_device(db, vehicle, key)
+        return verify_device(db, vehicle, key)
 
     events = app.websocket_manager
     if vehicle == VEHICLE:
@@ -376,7 +388,7 @@ async def device(socket: WebSocket, vehicle: Id, db: Database):
         peer = Peer(socket, credentials[0][7:].encode("ascii"), validate,
                     original=socket.headers.getlist("x-iot-demo") == [Q6_PROTOCOL])
         try:
-            await run_in_threadpool(validate)
+            peer.authorized_until = await run_in_threadpool(validate) + DEVICE_AUTH_S
             async with events.device_lock:
                 if events.physical.peer is not None:
                     await socket.close(code=1008)

@@ -264,3 +264,57 @@ def test_bound_control_disconnect_revokes_even_with_same_session_observing():
         assert not channel.owns(b"buyer", permit)
         assert peer.socket.sent[-1]["p"].startswith("n|")
     asyncio.run(exercise())
+
+
+def test_delayed_device_validation_revokes_turn_without_reconnecting_or_rearming():
+    completed = Event()
+
+    def validate():
+        if not completed.wait(3):
+            raise TimeoutError()
+        return time.monotonic()
+
+    async def exercise():
+        class Link(Socket):
+            def __init__(self):
+                super().__init__()
+                self.incoming = asyncio.Queue()
+
+            async def send_json(self, data):
+                await super().send_json(data)
+                fields = data["p"].split("|")
+                reply = f"a|{fields[1]}|{fields[2]}|{fields[3]}|{fields[4]}|ok"
+                await self.incoming.put({"p": reply, "mac": signature(peer.key, reply)})
+
+            async def receive_json(self):
+                return await self.incoming.get()
+
+        events = PlatformEvents(dispatch=True, device_connections=True)
+        channel = events.physical
+        socket = Link()
+        channel.peer = peer = Peer(socket, b"in-process-test-key", validate)
+        peer.authorized_until = time.monotonic() + .4
+        task = asyncio.create_task(channel.maintain(peer, lambda: True))
+        try:
+            while not peer.ready:
+                await asyncio.sleep(.01)
+            permit = await channel.claim(b"buyer", None)
+            assert permit
+            await asyncio.sleep(.75)
+            assert channel.owner_status(b"buyer", permit) == "device_authorization_expired"
+            assert channel.link_ready() and not socket.closed and not task.done()
+            assert [message["p"].split("|")[0] for message in socket.sent][-2:] == ["n", "p"]
+            assert await channel.claim(b"buyer", permit) is None
+            completed.set()
+            for _ in range(40):
+                if channel.ready():
+                    break
+                await asyncio.sleep(.01)
+            assert channel.ready() and not channel.owns(b"buyer", permit)
+            assert await channel.claim(b"buyer", None)
+        finally:
+            completed.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())

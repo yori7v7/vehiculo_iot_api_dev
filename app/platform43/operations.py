@@ -71,11 +71,23 @@ async def arm(vehicle: Id, data: LeaseRequest, credentials: LeaseCredential, db:
     channel = ws.physical
     bound = channel.connection is not None and data.permiso_control is not None
     revision = None if bound else await run_in_threadpool(check_buyer, db, key, vehicle)
-    token = await channel.claim(key, data.permiso_control, revision) if ws.dispatch and key in ws.controllers else None
+    connected = key in ws.controllers
+    token = await channel.claim(key, data.permiso_control, revision) if ws.dispatch and connected else None
     elapsed = int((time.monotonic() - started) * 1000)
     if not token or not data.permiso_control or elapsed >= 500:
-        logger.warning("physical_turn transport=http operation=%s result=%s elapsed_ms=%d",
-                       "renew" if data.permiso_control else "acquire", "ok" if token else "refused", elapsed)
+        reason = "ok"
+        if not token:
+            if not ws.dispatch:
+                reason = "dispatch_inhibited"
+            elif not connected:
+                reason = "buyer_socket_missing"
+            else:
+                reason = (channel.owner_status(key, data.permiso_control) if data.permiso_control
+                          else channel.lease_status())
+                if reason == "ok":
+                    reason = "claim_refused"
+        logger.warning("physical_turn transport=http operation=%s result=%s reason=%s elapsed_ms=%d",
+                       "renew" if data.permiso_control else "acquire", "ok" if token else "refused", reason, elapsed)
     if not token:
         raise conflict("El dispositivo o el turno físico no están disponibles.")
     return {"permiso_control": token, "vigencia_ms": channel.remaining_ms(), "procesamiento_ms": elapsed}
@@ -229,6 +241,8 @@ async def move(vehicle: Id, data: PhysicalMovementRequest, actor: Actor, db: Dat
         hold = None
         if physical_mode:
             if code != 0 and not authorized():
+                logger.warning("physical_turn transport=http operation=move result=%s",
+                               physical.owner_status(actor.key, data.permiso_control))
                 raise conflict("Se requiere un turno físico vigente.")
             hold = duration(code, data.duracion_ms, data.modalidad, allow_original=dispatch["demo_original"])
             if hold is None:

@@ -22,6 +22,7 @@ DIRECTIONS = frozenset((1, 2, 4, 5, 6, 8, 9, 10))
 AUXILIARY = frozenset((16, 32, 128))
 LEASE_S = 3.5
 ACK_S = 1.5
+DEVICE_AUTH_S = 2
 
 
 def signature(secret, text):
@@ -61,6 +62,7 @@ class Peer:
         self.ready = False
         self.closed = False
         self.last_ack = time.monotonic()
+        self.authorized_until = None
         self.pending = {}
         self.lock = asyncio.Lock()
         self.original = original
@@ -128,18 +130,43 @@ class PhysicalChannel:
         self.authorized_until = 0.0
         self.lease_lock = asyncio.Lock()
 
-    def ready(self):
+    def link_ready(self):
         return bool(self.peer and self.peer.ready and not self.peer.closed
                     and time.monotonic() - self.peer.last_ack <= ACK_S)
 
-    def valid_lease(self):
+    def ready(self):
+        return bool(self.link_ready() and (self.peer.authorized_until is None or
+                    self.peer.authorized_until > time.monotonic()))
+
+    def lease_status(self):
         now = time.monotonic()
-        return bool(self.ready() and self.lease and self.lease[2] > now and
-                    (self.connection is None or self.authorized_until > now))
+        if not self.link_ready():
+            return "device_ack_expired"
+        if not self.ready():
+            return "device_authorization_expired"
+        if not self.lease:
+            return "no_owner"
+        if self.lease[2] <= now:
+            return "lease_expired"
+        if self.connection is not None and self.authorized_until <= now:
+            return "buyer_authorization_expired"
+        return "ok"
+
+    def valid_lease(self):
+        return self.lease_status() == "ok"
+
+    def owner_status(self, actor, token):
+        status = self.lease_status()
+        if status != "ok":
+            return status
+        if self.lease[0] != actor:
+            return "different_session"
+        if not isinstance(token, str) or not token.isascii() or not compare_digest(self.lease[1], token):
+            return "different_permit"
+        return "ok"
 
     def owns(self, actor, token):
-        return bool(self.valid_lease() and isinstance(token, str) and token.isascii()
-                    and self.lease[0] == actor and compare_digest(self.lease[1], token))
+        return self.owner_status(actor, token) == "ok"
 
     def remaining_ms(self):
         if not self.valid_lease():
@@ -202,7 +229,8 @@ class PhysicalChannel:
 
     async def emit(self, kind, code=0, millis=0, event=None, allowed=None):
         peer = self.peer
-        if not peer or not self.ready():
+        ready = self.link_ready() if kind in ("n", "s") else self.ready()
+        if not peer or not ready:
             return
         try:
             frame = await peer.send(kind, code, millis, event, allowed)
@@ -241,7 +269,6 @@ class PhysicalChannel:
     async def maintain(self, peer, enabled):
         await peer.send("n")
         reports = asyncio.Queue(maxsize=32)
-        authorized_until = time.monotonic() + 2
 
         async def receive():
             while True:
@@ -258,18 +285,18 @@ class PhysicalChannel:
                 await self.report("ack_dispositivo", await reports.get())
 
         async def validate_device():
-            nonlocal authorized_until
             while True:
                 started = time.monotonic()
                 try:
-                    await run_in_threadpool(peer.validate)
+                    verified_at = await run_in_threadpool(peer.validate)
                 except DatabaseError:
                     logger.warning("physical_turn operation=device_authorize result=database_error")
                 else:
-                    authorized_until = started + 2
+                    peer.authorized_until = verified_at + DEVICE_AUTH_S
                 await asyncio.sleep(max(0, started + 1 - time.monotonic()))
 
         async def pulse():
+            waiting_for_validation = False
             while True:
                 await asyncio.sleep(.32)
                 now = time.monotonic()
@@ -277,12 +304,13 @@ class PhysicalChannel:
                         or any(now - frame.sent > ACK_S for frame in peer.pending.values())):
                     logger.warning("physical_turn operation=heartbeat result=device_ack_expired")
                     raise TimeoutError("Canal sin ACK reciente.")
-                if now >= authorized_until:
+                awaiting = peer.authorized_until is not None and now >= peer.authorized_until
+                if awaiting and not waiting_for_validation:
                     logger.warning("physical_turn operation=heartbeat result=device_authorization_expired")
-                    raise TimeoutError("Validación del dispositivo vencida.")
+                waiting_for_validation = awaiting
                 async with self.lease_lock:
                     if self.lease and not self.valid_lease():
-                        logger.warning("physical_turn operation=heartbeat result=expired")
+                        logger.warning("physical_turn operation=heartbeat result=%s", self.lease_status())
                         await self.revoke()
                     if peer.ready:
                         await peer.send("k" if enabled() and self.valid_lease() else "p")
