@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import pytest
 from app.platform43.operations import PhysicalMovementRequest
 from app.platform43.physical_e import Peer, PhysicalChannel, duration, signature
 from app.platform43.sockets import PlatformEvents
+from app.platform43 import sockets
 
 
 class Socket:
@@ -127,6 +129,62 @@ def test_original_single_pulse_stop_and_capability():
         peer.accept(ack(peer, stop))
         assert 0 < peer.original_until - time.monotonic() <= .4
         assert len(socket.sent) == 3
+    asyncio.run(exercise())
+
+
+def test_original_requires_current_supervision(monkeypatch, tmp_path):
+    approval = tmp_path / "dispatch.q6.supervised"
+    monkeypatch.setattr(sockets, "ORIGINAL_APPROVAL", approval)
+    events = PlatformEvents(dispatch=True, device_connections=True)
+    assert not events.original_allowed()
+    approval.touch()
+    assert events.original_allowed()
+    assert not PlatformEvents(dispatch=False, device_connections=True).original_allowed()
+    past = time.time() - sockets.ORIGINAL_WINDOW_S - 1
+    os.utime(approval, (past, past))
+    assert not events.original_allowed()
+
+
+def test_original_loses_supervision_and_sends_signed_stop():
+    async def exercise():
+        class Loopback(Socket):
+            def __init__(self):
+                super().__init__()
+                self.received = asyncio.Queue()
+
+            async def send_json(self, data):
+                await super().send_json(data)
+                kind, nonce, seq, event, code, *_ = data["p"].split("|")
+                assert data["mac"] == signature(peer.key, data["p"])
+                text = f"a|{nonce}|{seq}|{event}|{code}|ok"
+                await self.received.put({"p": text, "mac": signature(peer.key, text)})
+
+            async def receive_json(self):
+                return await self.received.get()
+
+        peer = Peer(Loopback(), b"synthetic-credential", lambda: None, original=True)
+        stopped = asyncio.Event()
+
+        async def report(phase, frame):
+            if phase == "ack_dispositivo" and frame.code == 0:
+                stopped.set()
+
+        channel = PhysicalChannel(report)
+        channel.peer = peer
+        supervised = True
+        maintain = asyncio.create_task(channel.maintain(peer, lambda: True, lambda: supervised))
+        try:
+            async with asyncio.timeout(2):
+                while not channel.ready():
+                    await asyncio.sleep(0)
+                assert await channel.claim(b"buyer", None)
+                await channel.emit("m", 64, 300, "e" * 32)
+                supervised = False
+                await stopped.wait()
+        finally:
+            maintain.cancel()
+            await asyncio.gather(maintain, return_exceptions=True)
+
     asyncio.run(exercise())
 
 
