@@ -1,5 +1,6 @@
 """Bounded control for the installed forklift. The existing WSS dispatcher owns it."""
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from hmac import compare_digest, digest
@@ -7,6 +8,10 @@ from secrets import token_hex, token_urlsafe
 from uuid import uuid4
 
 from starlette.concurrency import run_in_threadpool
+
+from app.errors.database import DatabaseError
+
+logger = logging.getLogger(__name__)
 
 VEHICLE = 1
 PROTOCOL = "iot43-e1"
@@ -118,6 +123,9 @@ class PhysicalChannel:
         self.lease = None
         self.demo_lease = None
         self.revision = None
+        self.connection = None
+        self.acquire_id = None
+        self.authorized_until = 0.0
         self.lease_lock = asyncio.Lock()
 
     def ready(self):
@@ -125,13 +133,32 @@ class PhysicalChannel:
                     and time.monotonic() - self.peer.last_ack <= ACK_S)
 
     def valid_lease(self):
-        return bool(self.ready() and self.lease and self.lease[2] > time.monotonic())
+        now = time.monotonic()
+        return bool(self.ready() and self.lease and self.lease[2] > now and
+                    (self.connection is None or self.authorized_until > now))
 
     def owns(self, actor, token):
         return bool(self.valid_lease() and isinstance(token, str) and token.isascii()
                     and self.lease[0] == actor and compare_digest(self.lease[1], token))
 
-    async def claim(self, actor, token, revision=None):
+    def remaining_ms(self):
+        if not self.valid_lease():
+            return 0
+        until = self.lease[2] if self.connection is None else min(self.lease[2], self.authorized_until)
+        return max(0, int((until - time.monotonic()) * 1000))
+
+    async def check_owner(self, connection, token, revision, started):
+        async with self.lease_lock:
+            if self.connection is not connection or not self.lease or self.lease[1] != token:
+                return
+            if revision != self.revision or not self.valid_lease() or started + LEASE_S <= time.monotonic():
+                logger.warning("physical_turn operation=authorize result=%s",
+                               "revision_changed" if revision != self.revision else "expired")
+                await self.revoke()
+            else:
+                self.authorized_until = max(self.authorized_until, started + LEASE_S)
+
+    async def claim(self, actor, token, revision=None, *, connection=None, verified_at=None, acquire_id=None):
         async with self.lease_lock:
             first = token is None
             if not self.ready():
@@ -139,20 +166,29 @@ class PhysicalChannel:
             if token is not None:
                 if not self.owns(actor, token):
                     return None
-                if revision != self.revision:
+                if connection is not None and self.connection is not connection:
+                    return None
+                if revision is not None and revision != self.revision:
                     await self.revoke()
                     return None
             elif self.valid_lease():
-                return None
+                return self.lease[1] if (connection is not None and self.connection is connection and
+                    self.lease[0] == actor and acquire_id == self.acquire_id) else None
             else:
                 # Drop an expired lease and establish neutral before a new operator can act.
                 if self.lease:
                     await self.revoke()
                 if not self.ready():
                     return None
+                if connection is not None and (verified_at is None or verified_at + LEASE_S <= time.monotonic()):
+                    return None
                 token = token_urlsafe(32)
+                self.connection = connection
+                self.acquire_id = acquire_id
+                self.authorized_until = verified_at + LEASE_S if connection is not None else 0.0
             self.lease = (actor, token, time.monotonic() + LEASE_S)
-            self.revision = revision
+            if first:
+                self.revision = revision
             peer = self.peer
             if first and peer:
                 try:
@@ -178,6 +214,9 @@ class PhysicalChannel:
     async def revoke(self):
         self.lease = None
         self.demo_lease = None
+        self.connection = None
+        self.acquire_id = None
+        self.authorized_until = 0.0
         await self.emit("n")
 
     async def release(self, actor, token):
@@ -190,6 +229,9 @@ class PhysicalChannel:
         if self.peer is peer:
             self.lease = None
             self.demo_lease = None
+            self.connection = None
+            self.acquire_id = None
+            self.authorized_until = 0.0
             self.peer = None
         try:
             await asyncio.wait_for(peer.socket.close(code=1008), .6)
@@ -198,35 +240,58 @@ class PhysicalChannel:
 
     async def maintain(self, peer, enabled):
         await peer.send("n")
+        reports = asyncio.Queue(maxsize=32)
+        authorized_until = time.monotonic() + 2
+
         async def receive():
             while True:
                 frame = peer.accept(await peer.socket.receive_json())
                 if frame.kind in ("m", "d"):
-                    await self.report("ack_dispositivo", frame)
+                    try:
+                        reports.put_nowait(frame)
+                    except asyncio.QueueFull:
+                        # A blocked observer must not stop reading signed device heartbeats.
+                        pass
+
+        async def report():
+            while True:
+                await self.report("ack_dispositivo", await reports.get())
+
+        async def validate_device():
+            nonlocal authorized_until
+            while True:
+                started = time.monotonic()
+                try:
+                    await run_in_threadpool(peer.validate)
+                except DatabaseError:
+                    logger.warning("physical_turn operation=device_authorize result=database_error")
+                else:
+                    authorized_until = started + 2
+                await asyncio.sleep(max(0, started + 1 - time.monotonic()))
 
         async def pulse():
-            next_auth = time.monotonic()
             while True:
                 await asyncio.sleep(.32)
                 now = time.monotonic()
                 if (now - peer.last_ack > ACK_S
                         or any(now - frame.sent > ACK_S for frame in peer.pending.values())):
+                    logger.warning("physical_turn operation=heartbeat result=device_ack_expired")
                     raise TimeoutError("Canal sin ACK reciente.")
-                if now >= next_auth:
-                    await run_in_threadpool(peer.validate)
-                    next_auth = now + 2
+                if now >= authorized_until:
+                    logger.warning("physical_turn operation=heartbeat result=device_authorization_expired")
+                    raise TimeoutError("Validación del dispositivo vencida.")
                 async with self.lease_lock:
                     if self.lease and not self.valid_lease():
+                        logger.warning("physical_turn operation=heartbeat result=expired")
                         await self.revoke()
                     if peer.ready:
                         await peer.send("k" if enabled() and self.valid_lease() else "p")
-        receiving = asyncio.create_task(receive())
-        pulsing = asyncio.create_task(pulse())
+        tasks = [asyncio.create_task(work()) for work in (receive, pulse, report, validate_device)]
         try:
-            done, _ = await asyncio.wait((receiving, pulsing), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            for task in (receiving, pulsing):
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(receiving, pulsing, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)

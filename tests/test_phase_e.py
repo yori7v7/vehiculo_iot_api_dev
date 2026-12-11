@@ -1,5 +1,7 @@
 import asyncio
+import json
 import time
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +9,7 @@ import pytest
 from app.platform43.operations import PhysicalMovementRequest, original_available
 from app.platform43.physical_e import Peer, PhysicalChannel, duration, signature
 from app.platform43.sockets import PlatformEvents
+from app.platform43 import sockets
 
 
 class Socket:
@@ -178,5 +181,86 @@ def test_physical_lease_is_bound_to_browser_session_and_released_on_disconnect()
         assert events.physical.owns(b"buyer", lease)
         await events.controller_lost(b"buyer", control)
         assert not events.physical.owns(b"buyer", lease)
+        assert peer.socket.sent[-1]["p"].startswith("n|")
+    asyncio.run(exercise())
+
+
+def test_owner_turn_renews_while_rds_checks_and_other_window_stays_passive(monkeypatch):
+    started, allow_check = Event(), Event()
+    revision = (1, (10, 20))
+    calls = []
+
+    def check(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            time.sleep(.22)
+        else:
+            started.set()
+            allow_check.wait(2)
+        return revision
+
+    monkeypatch.setattr(sockets, "check_buyer", check)
+
+    async def exercise():
+        class Browser(Socket):
+            def __init__(self):
+                super().__init__()
+                self.messages = asyncio.Queue()
+                self.replies = asyncio.Queue()
+
+            async def receive(self):
+                return await self.messages.get()
+
+            async def send_json(self, data):
+                await self.replies.put(data)
+
+            async def send(self, attempt, permit=None):
+                await self.messages.put({"type": "websocket.receive", "text": json.dumps({
+                    "tipo": "turno_renovar" if permit else "turno_adquirir",
+                    "intento": attempt, "permiso_control": permit})})
+                return await asyncio.wait_for(self.replies.get(), timeout=1)
+
+        events = PlatformEvents(dispatch=True, device_connections=True)
+        channel = events.physical
+        channel.peer = peer = Peer(Socket(), b"synthetic-credential", lambda: None)
+        peer.accept(ack(peer, await peer.send("n")))
+        actor = SimpleNamespace(key=b"buyer")
+        control = SimpleNamespace(socket=Browser(), actor=actor, vehicle=1, db=None, version=1)
+        monitor = SimpleNamespace(socket=Browser(), actor=actor, vehicle=1, db=None, version=1)
+        running = asyncio.create_task(sockets.maintain_buyer(control, events))
+        try:
+            acquired = await control.socket.send(1)
+            assert acquired["resultado"] == "ok" and acquired["procesamiento_ms"] >= 210
+            permit = acquired["permiso_control"]
+            assert await asyncio.to_thread(started.wait, .8)
+            proof = await control.socket.send(2, permit)
+            assert proof["resultado"] == "ok" and proof["intento"] == 2
+            assert proof["procesamiento_ms"] < 150
+            assert await channel.claim(actor.key, permit, connection=monitor) is None
+            await channel.release(actor.key, "x" * 43)
+            assert channel.owns(actor.key, permit)
+            channel.authorized_until = time.monotonic() - .1
+            assert (await control.socket.send(3, permit))["resultado"] == "revocado"
+        finally:
+            allow_check.set()
+            await control.socket.messages.put({"type": "websocket.disconnect"})
+            await running
+
+    asyncio.run(exercise())
+
+
+def test_bound_control_disconnect_revokes_even_with_same_session_observing():
+    async def exercise():
+        events = PlatformEvents(dispatch=True, device_connections=True)
+        channel = events.physical
+        channel.peer = peer = Peer(Socket(), b"synthetic-credential", lambda: None)
+        peer.accept(ack(peer, await peer.send("n")))
+        control, monitor = object(), object()
+        events.controllers = {b"buyer": {control, monitor}}
+        permit = await channel.claim(b"buyer", None, (1, (10,)), connection=control,
+                                     verified_at=time.monotonic(), acquire_id=1)
+        await events.controller_lost(b"buyer", control)
+        assert events.controllers[b"buyer"] == {monitor}
+        assert not channel.owns(b"buyer", permit)
         assert peer.socket.sent[-1]["p"].startswith("n|")
     asyncio.run(exercise())

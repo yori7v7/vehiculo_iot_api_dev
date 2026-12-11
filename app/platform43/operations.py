@@ -1,8 +1,10 @@
 """Contratos de control y monitoreo de 4.2 detrás de autorización por unidad."""
 import logging
+import time
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Request, Response, Security
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import Field, StrictInt
 from starlette.concurrency import run_in_threadpool
 
@@ -23,7 +25,7 @@ from .capabilities import command_catalog, permits_original
 from .demos import AuthorizedDemo, demo_entry, descriptions, operational_steps
 from .models import Id
 from .physical_e import DIRECTIONS, Q6_PULSE_MS, VEHICLE, duration
-from .security import Actor, Database, all_rows, audit, authorized_unit, conflict, missing
+from .security import Actor, Database, all_rows, audit, authorized_unit, bearer, conflict, denied, digest, missing
 
 router = APIRouter(prefix="/plataforma", tags=["4.3 Control y monitoreo"])
 logger = logging.getLogger(__name__)
@@ -50,24 +52,40 @@ def check_buyer(db, key, vehicle):
                                              command_catalog(cursor, row, actor.role).values())))
 
 
+LeaseCredential = Annotated[HTTPAuthorizationCredentials | None, Security(bearer)]
+
+
+def lease_key(credentials):
+    if credentials is None or len(credentials.credentials) != 43 or not credentials.credentials.isascii():
+        raise denied()
+    return digest(credentials.credentials)
+
+
 @router.post("/vehiculos/{vehicle}/armado")
-async def arm(vehicle: Id, data: LeaseRequest, actor: Actor, db: Database, request: Request):
-    ws = request.app.state.websocket_manager
+async def arm(vehicle: Id, data: LeaseRequest, credentials: LeaseCredential, db: Database, request: Request):
     if vehicle != VEHICLE:
         raise missing()
-    revision = await run_in_threadpool(check_buyer, db, actor.key, vehicle)
-    if (not ws.dispatch or actor.key not in ws.controllers
-            or not (token := await ws.physical.claim(actor.key, data.permiso_control, revision))):
+    ws = request.app.state.websocket_manager
+    key = lease_key(credentials)
+    started = time.monotonic()
+    channel = ws.physical
+    bound = channel.connection is not None and data.permiso_control is not None
+    revision = None if bound else await run_in_threadpool(check_buyer, db, key, vehicle)
+    token = await channel.claim(key, data.permiso_control, revision) if ws.dispatch and key in ws.controllers else None
+    elapsed = int((time.monotonic() - started) * 1000)
+    if not token or not data.permiso_control or elapsed >= 500:
+        logger.warning("physical_turn transport=http operation=%s result=%s elapsed_ms=%d",
+                       "renew" if data.permiso_control else "acquire", "ok" if token else "refused", elapsed)
+    if not token:
         raise conflict("El dispositivo o el turno físico no están disponibles.")
-    return {"permiso_control": token}
+    return {"permiso_control": token, "vigencia_ms": channel.remaining_ms(), "procesamiento_ms": elapsed}
 
 
 @router.delete("/vehiculos/{vehicle}/armado", status_code=204)
-async def disarm(vehicle: Id, data: LeaseRequest, actor: Actor, db: Database, request: Request):
+async def disarm(vehicle: Id, data: LeaseRequest, credentials: LeaseCredential, request: Request):
     if vehicle != VEHICLE:
         raise missing()
-    await run_in_threadpool(check_buyer, db, actor.key, vehicle)
-    await request.app.state.websocket_manager.physical.release(actor.key, data.permiso_control)
+    await request.app.state.websocket_manager.physical.release(lease_key(credentials), data.permiso_control)
     return Response(status_code=204)
 
 

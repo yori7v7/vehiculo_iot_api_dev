@@ -1,6 +1,8 @@
 """WSS de navegador con ticket de un uso y canal de dispositivo independiente."""
 import asyncio
+import json
 import logging
+import time
 from datetime import UTC, datetime
 from hmac import compare_digest
 from secrets import token_urlsafe
@@ -14,7 +16,7 @@ from app.errors.database import DatabaseError
 from app.websocket.events import InitialStateEvent
 from app.websocket.manager import WebSocketManager
 from .models import Id
-from .operations import state
+from .operations import check_buyer, state
 from .physical_e import AUXILIARY, PROTOCOL, Q6_PROTOCOL, VEHICLE, PhysicalChannel, Peer
 from .security import Actor, Database, authorized_unit, digest, missing, one, unit
 
@@ -66,7 +68,10 @@ class Subscription:
             if row["version"] != self.version:
                 raise missing()
             if initial:
-                return InitialStateEvent.from_state(self.vehicle, state(connection, self.vehicle, actor)).model_dump(mode="json")
+                event = InitialStateEvent.from_state(self.vehicle, state(connection, self.vehicle, actor)).model_dump(mode="json")
+                if self.vehicle == VEHICLE and actor.role == "usuario":
+                    event["turno_fisico_wss"] = True
+                return event
 
     async def send_json(self, event):
         await run_in_threadpool(self.check)
@@ -85,6 +90,98 @@ async def maintain(socket, validate):
             await run_in_threadpool(validate)
 
 
+async def maintain_buyer(sub, events):
+    channel = events.physical
+    acquired = asyncio.Event()
+
+    async def authorize():
+        while True:
+            lease = channel.lease if channel.connection is sub else None
+            if lease is None:
+                try:
+                    await asyncio.wait_for(acquired.wait(), timeout=2)
+                except TimeoutError:
+                    if channel.connection is not sub:
+                        try:
+                            await run_in_threadpool(sub.check)
+                        except DatabaseError:
+                            logger.warning("physical_turn transport=wss operation=idle_check result=database_error")
+                acquired.clear()
+                continue
+            started = time.monotonic()
+            try:
+                revision = await run_in_threadpool(check_buyer, sub.db, sub.actor.key, sub.vehicle)
+            except DatabaseError:
+                logger.warning("physical_turn transport=wss operation=authorize result=database_error")
+            except HTTPException:
+                logger.warning("physical_turn transport=wss operation=authorize result=revoked")
+                await channel.check_owner(sub, lease[1], None, started)
+                raise
+            else:
+                elapsed = int((time.monotonic() - started) * 1000)
+                if elapsed >= 500:
+                    logger.warning("physical_turn transport=wss operation=authorize result=ok elapsed_ms=%d", elapsed)
+                await channel.check_owner(sub, lease[1], revision, started)
+            await asyncio.sleep(max(0, started + 1 - time.monotonic()))
+
+    async def receive():
+        while True:
+            message = await sub.socket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+            raw = message.get("text", "")
+            try:
+                data = json.loads(raw) if isinstance(raw, str) and len(raw) <= 256 else None
+            except ValueError:
+                data = None
+            if not isinstance(data, dict) or data.get("tipo") not in ("turno_adquirir", "turno_renovar"):
+                await sub.close(code=1008)
+                return
+            attempt = data.get("intento")
+            provided = data.get("permiso_control")
+            acquiring = data["tipo"] == "turno_adquirir"
+            valid_permit = provided is None if acquiring else (
+                isinstance(provided, str) and provided.isascii() and len(provided) == 43)
+            if type(attempt) is not int or not 0 < attempt <= 2**53 - 1 or not valid_permit:
+                await sub.close(code=1008)
+                return
+            started = time.monotonic()
+            result = "revocado"
+            token = None
+            if events.dispatch:
+                try:
+                    revision = await run_in_threadpool(check_buyer, sub.db, sub.actor.key, sub.vehicle) if acquiring else None
+                    if not acquiring or revision[0] == sub.version:
+                        token = await channel.claim(sub.actor.key, provided, revision, connection=sub,
+                                                    verified_at=started, acquire_id=attempt)
+                except DatabaseError:
+                    result = "temporal"
+                except HTTPException:
+                    result = "revocado"
+            if token:
+                result = "ok"
+                if acquiring:
+                    acquired.set()
+            elapsed = int((time.monotonic() - started) * 1000)
+            if acquiring or not token or elapsed >= 500:
+                logger.warning("physical_turn transport=wss operation=%s result=%s elapsed_ms=%d intento=%d",
+                               "acquire" if acquiring else "renew", result, elapsed, attempt)
+            await sub.socket.send_json({"tipo_evento": "turno_fisico", "id_vehiculo": sub.vehicle,
+                                        "intento": attempt, "resultado": result, "permiso_control": token,
+                                        "vigencia_ms": channel.remaining_ms() if token else 0,
+                                        "procesamiento_ms": elapsed})
+
+    tasks = [asyncio.create_task(work()) for work in (receive, authorize)]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @router.websocket("/ws/vehiculos/{vehicle}")
 async def browser(socket: WebSocket, vehicle: Id, db: Database):
     app = socket.app.state
@@ -100,7 +197,10 @@ async def browser(socket: WebSocket, vehicle: Id, db: Database):
         await app.websocket_manager.connect(vehicle, sub, lambda: run_in_threadpool(sub.check, initial=True))
         if vehicle == VEHICLE:
             app.websocket_manager.controllers.setdefault(actor.key, set()).add(sub)
-        await maintain(socket, sub.check)
+        if vehicle == VEHICLE and actor.role == "usuario":
+            await maintain_buyer(sub, app.websocket_manager)
+        else:
+            await maintain(socket, sub.check)
     except asyncio.CancelledError:
         pass
     except (HTTPException, DatabaseError, WebSocketDisconnect, RuntimeError) as error:
@@ -113,9 +213,9 @@ async def browser(socket: WebSocket, vehicle: Id, db: Database):
     finally:
         if sub:
             with CancelScope(shield=True):
-                await app.websocket_manager.disconnect(vehicle, sub, close=False)
                 if vehicle == VEHICLE:
                     await app.websocket_manager.controller_lost(sub.actor.key, sub)
+                await app.websocket_manager.disconnect(vehicle, sub, close=False)
 
 
 def verify_device(db, vehicle, key):
@@ -144,11 +244,12 @@ class PlatformEvents(WebSocketManager):
         if slots is None:
             return
         slots.discard(sub)
-        if slots:
-            return
-        self.controllers.pop(actor, None)
+        if not slots:
+            self.controllers.pop(actor, None)
         async with self.physical.lease_lock:
-            if self.physical.lease and self.physical.lease[0] == actor and actor not in self.controllers:
+            bound = self.physical.connection
+            if self.physical.lease and self.physical.lease[0] == actor and (
+                    bound is sub or (bound is None and not slots)):
                 await self.physical.revoke()
 
     async def report_physical(self, phase, frame):
