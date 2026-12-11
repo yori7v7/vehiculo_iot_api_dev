@@ -1,4 +1,12 @@
-# Firmware ESP8266 - Excavadora IoT AWS
+# Firmware ESP8266 del montacargas RC-IOT-001
+
+El directorio y el sketch conservan su nombre histórico. El equipo final es el Mini RC Forklift HJ2025-1D. La versión de 5.4 añade a través de `PhaseEControl.h` el canal firmado `iot43-e1`, STOP inicial con salidas en cero, vigencia de órdenes, rechazo de tramas obsoletas y watchdog local. El operador comprobó la operación física del producto final.
+
+DEMO_ORIGINAL usa Q6 durante 300 ms por activación. El usuario observó aproximadamente 15 s de operación autónoma. DETENER ordena la cancelación mediante CLAXON. La parada mecánica ante pérdida del enlace sigue sin confirmarse. [Arquitectura y validación 5.4](../../README.md)
+
+## Antecedentes del firmware
+
+Los protocolos, nombres y procedimientos siguientes documentan el desarrollo anterior a la integración final de 5.4.
 
 > **Referencia histórica.** Esta guía corresponde a Unidad 3 y 4.2. El sketch de esta rama incorpora el canal autenticado 4.3 y se documenta en la [portada de la API](../../README.md). La identidad binaria del firmware instalado quedó sin verificar en este cierre.
 

@@ -1,5 +1,7 @@
 # Guía técnica de la plataforma 4.3
 
+> Antecedente de la plataforma. Roles, datos y permisos siguen como referencia. Para el turno físico, el ACK, los trece comandos y DEMO_ORIGINAL, consulta el [cierre 5.4](../../README.md).
+
 [Portada y roles](../../README.md) · [Inventario HTTP](apis.md) · [Actualización y reversión](actualizacion-permisos.md) · [Guía del frontend](https://github.com/yori7v7/control-iot-u4/blob/main/assets/docs/4.3/README.md) · [Swagger de producción](https://100-30-4-62.nip.io/docs)
 
 ## Arquitectura e instalación

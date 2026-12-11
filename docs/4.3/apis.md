@@ -1,5 +1,15 @@
 # Inventario local de la API
 
+## Extensiones vigentes de 5.4
+
+- `POST /plataforma/vehiculos/{vehicle}/armado` adquiere o renueva el turno autorizado según el permiso de la solicitud. Devuelve `permiso_control`, `vigencia_ms` y `procesamiento_ms`. En el cliente final funciona como respaldo de WSS. `DELETE` sobre la misma ruta libera el permiso y devuelve 204.
+- `POST /plataforma/vehiculos/{vehicle}/movimientos` usa `id_comando` y admite `permiso_control`, `duracion_ms` y `modalidad`. Las órdenes físicas se validan contra el turno y el catálogo efectivo. `GET .../despacho` incluye `disponible_con_ack` para la unidad compatible.
+- En `/plataforma/ws/vehiculos/{vehicle}` se negocia `iot43` mediante ticket. El comprador de la unidad 1 puede adquirir o renovar su turno. Los eventos firmados del canal de dispositivo se reflejan en el canal de navegador como `despachado` y `ack_dispositivo`.
+
+[Contrato y seguridad vigentes](../../README.md#rest-wss-y-turno-físico)
+
+## Inventario de referencia de 4.3
+
 Inventario HTTP por modo de ejecución. La restauración 4.2 es un laboratorio histórico. El contrato vigente se publica en [Swagger 4.3](https://100-30-4-62.nip.io/docs) y [OpenAPI](https://100-30-4-62.nip.io/openapi.json). La [guía técnica](README.md) explica la autorización y el alcance de la evidencia.
 
 ## API de restauración 4.2 (histórica)

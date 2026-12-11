@@ -1,51 +1,43 @@
-# Vehículo IoT API · Actividad 4.3
+# Vehículo IoT API · Plataforma 4.3 y Actividad 5.4
 
-API FastAPI para administrar inventario, controlar la unidad asignada y monitorear la grúa IoT. Amazon RDS MySQL conserva el esquema histórico y sus referencias, y registra las entidades de la plataforma 4.3. Caddy expone HTTPS y WSS desde AWS EC2 Windows, con FastAPI en loopback.
+FastAPI autoriza, registra y despacha las órdenes del **Mini RC Forklift HJ2025-1D**, unidad **1**, serie **RC-IOT-001**. El backend final instalado y validado corresponde al commit [`aac24df`](https://github.com/yori7v7/vehiculo_iot_api_dev/commit/aac24df). El frontend validado corresponde a [`d3af3a1`](https://github.com/yori7v7/control-iot-u4/commit/d3af3a1).
 
-[API de producción](https://100-30-4-62.nip.io/) · [Swagger](https://100-30-4-62.nip.io/docs) · [Portal en GitHub Pages](https://yori7v7.github.io/control-iot-u4/) · [Código del frontend](https://github.com/yori7v7/control-iot-u4) · [Guía técnica 4.3](docs/4.3/README.md)
+[CONTROL oficial](https://yori7v7.github.io/control-iot-u4/) · [Beta](https://yori7v7.github.io/control-iot-u4/gemelo-beta/) · [API de producción](https://100-30-4-62.nip.io/) · [Swagger](https://100-30-4-62.nip.io/docs) · [OpenAPI](https://100-30-4-62.nip.io/openapi.json)
 
-## Roles y operación
+## Arquitectura y acceso
 
-| Rol | Permisos y alcance |
+Caddy termina TLS en **AWS EC2 Windows** y enruta a FastAPI y al auxiliar de voz. **Amazon RDS MySQL 8.4.9** conserva inventario, capacidades, sesiones, tickets, reservas, movimientos, recorridos y auditoría. GitHub Pages aloja CONTROL y MONITOREO. AWS quedó apagado al cierre documental.
+
+| Rol | Operación |
 | --- | --- |
-| Administrador (ID 1) | Gestiona clientes y accesos, modelos y capacidades, inventario, asignaciones, titularidad, DEMOS de fábrica y reservas. Consulta la auditoría. |
-| Comprador (ID 2) | Controla y monitorea la unidad física vendida y asignada, ID 1, serie `RC-IOT-001`. Gestiona DEMOS privadas de su titularidad y puede ejecutar las DEMOS habilitadas de la unidad. |
-| Invitado | Usa la unidad lógica de exhibición ID 4, serie `EXH-LOGICA-43`, con reserva exclusiva de 120 segundos, expiración y revocación. El catálogo actual permite DETENER (código 0) y AVANZAR (código 1). La API registra las órdenes con origen `INVITADO` y el invitado recibe eventos de su sesión. |
+| Administrador | Gestiona clientes, modelos, inventario, permisos, titularidad, reservas y DEMOS de fábrica. Consulta la auditoría. |
+| Comprador | Selecciona la unidad vendida y asignada desde **Cuenta → Mis vehículos**. Puede armar CONTROL físico, observar MONITOREO y gestionar recorridos privados según el catálogo efectivo. |
+| Invitado | Solicita una reserva de hasta 120 segundos para la exhibición lógica ID 4. Su alcance incluye DETENER y AVANZAR según el catálogo. |
 
-En **Administración → Modelos y capacidades**, **Actualizar modelo** guarda la habilitación del comprador para todas las unidades vendidas de ese modelo. La pertenencia al catálogo y el permiso de invitado se gestionan por separado. En **Control**, la sesión abierta del comprador vuelve a consultar los comandos efectivos al detectar un cambio. El backend comprueba cada orden por unidad y comando. Cada diagonal requiere también sus dos direcciones cardinales. DETENER permanece habilitado en el modelo. Una revocación bloquea órdenes posteriores. Una orden ya recibida sigue bajo control del dispositivo.
+La identidad usa Argon2id y sesiones bearer con vigencia de 30 minutos para cuentas. Cada WSS de navegador consume un ticket de un solo uso que vence a los 20 segundos. El canal del ESP8266 verifica su credencial y usa mensajes y ACK firmados. El servidor revalida titularidad, vigencia y catálogo. La revocación o el vencimiento requieren un nuevo armado manual. [Inventario de API](docs/4.3/apis.md)
 
-La única grúa física es una HJ2025-1D con ESP8266 NodeMCU, 74HC595 y ocho PC817. **Monitoreo** distingue el estado confirmado por la API de los eventos WSS. El indicador de despacho describe el enlace al dispositivo. La actuación mecánica se verifica por observación física. La DEMO programada se cancela mediante la API. La DEMO original autónoma (64) requiere el catálogo completo y un enlace compatible. En la comprobación física anterior, CLAXON (128) interrumpió esa secuencia. DETENER libera las salidas del ESP8266. La secuencia autónoma puede continuar.
+## REST, WSS y turno físico
 
-## API y seguridad
+- `POST /plataforma/sesion` abre una sesión. `GET /plataforma/vehiculos/{vehicle}/comandos` devuelve el catálogo efectivo. `POST /plataforma/vehiculos/{vehicle}/movimientos` recibe el `id_comando` de la unidad. En operación física usa el permiso, la duración y la modalidad cuando corresponda. La persistencia en RDS, el despacho y el ACK se distinguen.
+- El WSS de navegador en `/plataforma/ws/vehiculos/{vehicle}` anuncia la capacidad de turno. CONTROL adquiere el permiso exclusivo mediante `turno_adquirir` y lo renueva con `turno_renovar`. FastAPI correlaciona cada respuesta por `intento` y entrega la vigencia en milisegundos.
+- `POST /plataforma/vehiculos/{vehicle}/armado` sirve de respaldo con el mismo permiso. El cliente inicia HTTP a los 900 ms si WSS sigue pendiente. Acepta la primera confirmación válida antes del plazo compartido y cancela la otra solicitud. El turno del servidor conserva **3500 ms**. `DELETE .../armado` solicita la liberación.
+- El WSS de dispositivo en `/plataforma/ws/dispositivos/{vehicle}` usa `iot43-e1`. El ESP8266 NodeMCU controla el **74HC595** y los optoacopladores **PC817**. DETENER tiene prioridad y el watchdog local neutraliza las salidas cuando vence su autorización.
+- **MONITOREO** observa sin adquirir el turno. La pose del gemelo Three.js se estima a partir de las órdenes y los ACK. La observación física acredita la actuación mecánica. [Contrato del frontend](https://github.com/yori7v7/control-iot-u4/blob/main/assets/docs/5.4/contratos.md)
 
-- La **salud** se consulta en `GET /` y `GET /health/database`.
-- La **identidad** comienza en `POST /plataforma/sesion` y habilita el perfil, el cambio de contraseña y el cierre. El catálogo de exhibición y la solicitud de invitado están en `/plataforma/catalogo` y `/plataforma/invitados/{vehicle}`.
-- La **administración** se agrupa bajo `/plataforma/` e incluye dashboard, usuarios, modelos, unidades, asignación, titularidad, reservas, DEMOS de fábrica y auditoría.
-- La **operación** se agrupa en `/plataforma/vehiculos/{vehicle}/...` para catálogo, estado, historial, movimientos, despacho y DEMOS. El servidor verifica el alcance por unidad y la capacidad de cada orden.
-- Para **WSS**, el navegador solicita un ticket de un solo uso y se conecta a `/plataforma/ws/vehiculos/{vehicle}`. El ESP8266 usa `/plataforma/ws/dispositivos/{vehicle}` con credencial propia de la unidad.
+La [guía de CONTROL](https://github.com/yori7v7/control-iot-u4#usar-el-producto) documenta las cuatro modalidades, el modo Simulación, el registro lógico y el uso supervisado de la unidad física. [5.1 Gestos](https://yori7v7.github.io/practica-5-1-cv-iot/) · [5.2 Sensores](https://yori7v7.github.io/practica-5-2-sensores-iot/) · [5.3 Voz](https://yori7v7.github.io/practica-5-3-ia-iot/)
 
-Las cuentas usan contraseñas almacenadas con Argon2id. La API emite bearer con vigencia de 30 minutos para cuentas y 120 segundos para exhibición, almacena sus huellas y comprueba revocación, rol y pertenencia o reserva. El ticket WSS vence en 20 segundos y el servidor verifica el origen del navegador. Las claves `X-API-Key` pertenecen al modo histórico 4.2. En modo 4.3 se registran las rutas `/plataforma` y salud.
+## Comandos y demostraciones
 
-## Arquitectura y POO
+Los trece códigos son **0** DETENER, **1** AVANZAR, **2** RETROCEDER, **4** IZQUIERDA, **5** AVANZAR_IZQUIERDA, **6** RETROCEDER_IZQUIERDA, **8** DERECHA, **9** AVANZAR_DERECHA, **10** RETROCEDER_DERECHA, **16** LUCES, **32** VELOCIDAD, **64** DEMO_ORIGINAL y **128** CLAXON. Las direcciones se acotan a 5000 ms para mandos manuales, gestos y sensores, y a 10000 ms por voz extendida.
 
-`Settings` valida configuración. `MySQLDatabase` encapsula las conexiones y transacciones con PyMySQL y TLS. Las rutas FastAPI resuelven dependencias y delegan a servicios y repositorios. Los modelos Pydantic verifican las entradas y respuestas. `Identity` representa la sesión autorizada. `DemoExecutionManager` coordina ejecución y cancelación con `AuthorizedDemo`, que revalida cada paso. `PlatformEvents` gestiona las suscripciones y el despacho a dispositivos.
+**DEMO_ORIGINAL** es un auxiliar ordinario de la unidad compatible. El firmware aplica un **único pulso Q6 de 300 ms**. El operador observó unos 15 segundos de funcionamiento autónomo. Los visores representan tres ciclos estimados en 15 segundos. DETENER solicita la cancelación mediante CLAXON. La parada mecánica ante pérdida del enlace sigue sin confirmarse. Las DEMOS programadas se ejecutan y cancelan con sus rutas y pasos propios. [Firmware](firmware/Excavadora_IoT_AWS/README.md)
 
-RDS mantiene vehículos, comandos, estado, historial y DEMOS históricas. Las tablas `iot_*` añaden inventario por modelo, capacidades, titularidad, sesiones, reservas, tickets, DEMOS 4.3 y auditoría. Una reasignación conserva el historial anterior y crea una nueva versión de titularidad para acotar los datos y las DEMOS privadas. Las DEMOS de fábrica se vinculan al modelo.
+## Evidencia y limitaciones
 
-## Desarrollo y despliegue
+- En el cierre funcional se aprobaron **21 pruebas focalizadas de backend**. El diagnóstico aislado en EC2 con la cuenta real confirmó adquisición y renovación WSS, autorización REST hasta el punto previo a escribir y renovación HTTP con el mismo permiso.
+- El usuario confirmó simulación y operación física del producto con las cuatro modalidades de CONTROL. El [workflow final de CONTROL](https://github.com/yori7v7/control-iot-u4/actions/runs/48738119236) registró 105 pruebas JavaScript y 18 de navegador aprobadas.
+- Los estados de enlace y ACK describen la comunicación y la salida reportada. Sensores de posición y de elevación permitirían ajustar la pose, medir el error y comprobar el reposo mecánico directamente.
 
-Crea un entorno Python con las [dependencias de desarrollo](requirements-dev.txt) y usa `python -m pytest -q`. Para iniciar el laboratorio REST/WSS 4.3, prepara una instancia MySQL aislada, configura desarrollo con despacho inhibido y ejecuta `python -m scripts.local43`. La [guía técnica](docs/4.3/README.md) incluye los comandos y el alcance de las pruebas.
+Los procedimientos de instalación inicial, migración de capacidades, API key 4.2, candidatos de banco y habilitación especial de Q6 quedan como antecedentes. [Plataforma 4.3](docs/4.3/README.md) · [Migración 004](docs/4.3/actualizacion-permisos.md) · [Entrada histórica 4.2](https://github.com/yori7v7/vehiculo_iot_api_dev/blob/37e08f9a5f6183738705805270490e67c322424d/README.md)
 
-En producción, Caddy termina TLS y reenvía HTTP/WSS a FastAPI en `127.0.0.1:8000`. El servicio usa RDS MySQL 8.4.9 mediante TLS con la CA correspondiente y configuración privada. La [migración 004](scripts/migrations/004_capacidad_habilitada.sql) ya está aplicada. Añade `iot_capacidad.habilitada` y mantiene las capacidades e historiales existentes. La [guía de actualización](docs/4.3/actualizacion-permisos.md) resume la secuencia y la reversión ensayadas. El instalador y los respaldos se gestionan por el canal operativo privado. Publicar el código en GitHub es independiente de la instalación en EC2, RDS y el ESP8266.
-
-## Versiones y evidencia
-
-La instalación inicial 4.3 se identificó en `a05534204c9bed3e64f102eefc9b16361060ff51`. Su hijo `63287b7b7d3e292812b7f78929bb7d7f8ae76883` incorporó la edición de permisos de invitado conservando las capacidades existentes. La corrección instalada para el comprador se incorporó a partir de `1271f1d02f9f257df6df730ec0576c6c026e75f3`. El código de aplicación y el SQL de ese cambio se cotejaron con el paquete utilizado para la actualización.
-
-El [sketch 4.3](firmware/Excavadora_IoT_AWS/Excavadora_IoT_AWS.ino) es la referencia de código fuente del candidato. `GruaRC` gestiona la actuación mediante el registro de desplazamiento, `GestorWiFi` la conectividad Wi-Fi y `ClienteAWS` el enlace WSS. El [firmware histórico de Unidad 3 y 4.2](https://github.com/yori7v7/vehiculo_iot_api_dev/tree/37e08f9a5f6183738705805270490e67c322424d/firmware/Excavadora_IoT_AWS) documenta el canal legado. La identidad binaria del firmware cargado queda sin verificar en este cierre.
-
-El propietario había confirmado la interfaz en PC y teléfono, en vertical y horizontal. En la validación productiva de la corrección se verificaron la migración, la API local y pública y GitHub Pages. Con el despacho rehabilitado, el operador reportó funcionamiento físico satisfactorio y comprobó que RETROCEDER quedó bloqueado en una sesión abierta del comprador, que la consola se actualizó sin recarga y que el movimiento volvió tras rehabilitarlo. El ensayo físico individual de revocación y rehabilitación se limitó a RETROCEDER. La [guía técnica](docs/4.3/README.md#resultados-de-la-corrección) separa los resultados de laboratorio, producción y observación física.
-
-Las referencias de 4.1/4.2 conservan el contexto de la API key, Postman, GPIO y el prototipo de turnos con despacho simulado. [Portada histórica](https://github.com/yori7v7/vehiculo_iot_api_dev/blob/37e08f9a5f6183738705805270490e67c322424d/README.md) · [Turnos simulados históricos](docs/control_publico_temporal.md) · [Auditoría histórica HTTP](docs/auditoria_http.md) · [Procedimientos almacenados](docs/auditoria_sp.md).
-
-**Contexto académico.** Actividad 4.3 de Implementación de Soluciones I, Ingeniería en Sistemas Computacionales. Diego Yorel Castelán Silva, Tecnológico Nacional de México — Instituto Tecnológico de Pachuca, 2026.
+**Contexto académico.** Actividad 5.4 de Implementación de Soluciones IoT, Ingeniería en Sistemas Computacionales. Diego Yorel Castelán Silva (22200717), Tecnológico Nacional de México, Instituto Tecnológico de Pachuca. Docente Víctor Manuel Pinedo Fernández. Diciembre de 2026.

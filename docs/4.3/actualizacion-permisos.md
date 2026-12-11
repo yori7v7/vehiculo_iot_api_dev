@@ -1,5 +1,7 @@
 # Actualización incremental de permisos 4.3
 
+> Histórico. La migración 004 y las precauciones descritas corresponden a esa instalación. Consulta el [contrato vigente de 5.4](../../README.md#rest-wss-y-turno-físico) para operar el turno físico.
+
 [Guía técnica](README.md) · [Inventario HTTP](apis.md) · [Migración 004](../../scripts/migrations/004_capacidad_habilitada.sql) · [Guía del frontend](https://github.com/yori7v7/control-iot-u4/blob/main/assets/docs/4.3/README.md)
 
 La actualización productiva está concluida. El delta de FastAPI partió de la revisión de permisos de invitado `63287b7`. Incluyó el código de autorización del comprador y la migración 004. El frontend corregido se verificó en GitHub Pages en `2345874d9eb213fe4270a52313f00a67b1f7102e`. Los paquetes, manifiestos de instalación, respaldos y scripts específicos del servidor se conservan por el canal operativo privado.
