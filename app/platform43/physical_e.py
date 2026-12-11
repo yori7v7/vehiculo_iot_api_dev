@@ -60,7 +60,6 @@ class Peer:
         self.lock = asyncio.Lock()
         self.original = original
         self.original_until = 0.0
-        self.original_stopping = False
 
     def original_active(self):
         return time.monotonic() < self.original_until
@@ -82,9 +81,6 @@ class Peer:
             self.pending[frame.seq] = frame
             if code == 64:
                 self.original_until = frame.sent + Q6_GUARD_S
-                self.original_stopping = False
-            elif self.original_active() and (kind in ("s", "n", "p") or (kind == "m" and code in (0, 128))):
-                self.original_stopping = True
             await asyncio.wait_for(self.socket.send_json({"p": text, "mac": signature(self.key, text)}), .6)
             return frame
 
@@ -200,7 +196,7 @@ class PhysicalChannel:
         except (OSError, RuntimeError, TimeoutError):
             pass
 
-    async def maintain(self, peer, enabled, original_allowed=lambda: False):
+    async def maintain(self, peer, enabled):
         await peer.send("n")
         async def receive():
             while True:
@@ -223,8 +219,6 @@ class PhysicalChannel:
                     if self.lease and not self.valid_lease():
                         await self.revoke()
                     if peer.ready:
-                        if peer.original_active() and not peer.original_stopping and not original_allowed():
-                            await self.emit("m", 0, 0, uuid4().hex)
                         await peer.send("k" if enabled() and self.valid_lease() else "p")
         receiving = asyncio.create_task(receive())
         pulsing = asyncio.create_task(pulse())

@@ -1,14 +1,12 @@
 import asyncio
-import os
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from app.platform43.operations import PhysicalMovementRequest
+from app.platform43.operations import PhysicalMovementRequest, original_available
 from app.platform43.physical_e import Peer, PhysicalChannel, duration, signature
 from app.platform43.sockets import PlatformEvents
-from app.platform43 import sockets
 
 
 class Socket:
@@ -132,58 +130,38 @@ def test_original_single_pulse_stop_and_capability():
     asyncio.run(exercise())
 
 
-def test_original_requires_current_supervision(monkeypatch, tmp_path):
-    approval = tmp_path / "dispatch.q6.supervised"
-    monkeypatch.setattr(sockets, "ORIGINAL_APPROVAL", approval)
-    events = PlatformEvents(dispatch=True, device_connections=True)
-    assert not events.original_allowed()
-    approval.touch()
-    assert events.original_allowed()
-    assert not PlatformEvents(dispatch=False, device_connections=True).original_allowed()
-    past = time.time() - sockets.ORIGINAL_WINDOW_S - 1
-    os.utime(approval, (past, past))
-    assert not events.original_allowed()
+def test_original_availability_uses_effective_command_and_ready_dispatch():
+    available = {"demo_original": True, "estado": "disponible_con_ack"}
+    assert original_available(1, available, {0: {}, 64: {}})
+    assert not original_available(1, available, {0: {}, 16: {}})
+    assert not original_available(1, {**available, "demo_original": False}, {0: {}, 64: {}})
+    assert not original_available(2, available, {0: {}, 64: {}})
 
 
-def test_original_loses_supervision_and_sends_signed_stop():
+def test_original_uses_regular_lease_and_sends_signed_stop_on_release():
     async def exercise():
-        class Loopback(Socket):
-            def __init__(self):
-                super().__init__()
-                self.received = asyncio.Queue()
-
-            async def send_json(self, data):
-                await super().send_json(data)
-                kind, nonce, seq, event, code, *_ = data["p"].split("|")
-                assert data["mac"] == signature(peer.key, data["p"])
-                text = f"a|{nonce}|{seq}|{event}|{code}|ok"
-                await self.received.put({"p": text, "mac": signature(peer.key, text)})
-
-            async def receive_json(self):
-                return await self.received.get()
-
-        peer = Peer(Loopback(), b"synthetic-credential", lambda: None, original=True)
-        stopped = asyncio.Event()
-
-        async def report(phase, frame):
-            if phase == "ack_dispositivo" and frame.code == 0:
-                stopped.set()
-
-        channel = PhysicalChannel(report)
-        channel.peer = peer
-        supervised = True
-        maintain = asyncio.create_task(channel.maintain(peer, lambda: True, lambda: supervised))
-        try:
-            async with asyncio.timeout(2):
-                while not channel.ready():
-                    await asyncio.sleep(0)
-                assert await channel.claim(b"buyer", None)
-                await channel.emit("m", 64, 300, "e" * 32)
-                supervised = False
-                await stopped.wait()
-        finally:
-            maintain.cancel()
-            await asyncio.gather(maintain, return_exceptions=True)
+        events = PlatformEvents(dispatch=True, device_connections=True)
+        channel = events.physical
+        socket = Socket()
+        channel.peer = peer = Peer(socket, b"synthetic-credential", lambda: None, original=True)
+        assert not events.dispatch_status(1)["demo_original"]
+        peer.accept(ack(peer, await peer.send("n")))
+        assert events.dispatch_status(1)["demo_original"]
+        event = {"tipo_evento": "movimiento", "codigo": 64, "id_evento": "e" * 32, "duracion_ms": 300}
+        await events.to_device(1, event)
+        assert len(socket.sent) == 1
+        permit = await channel.claim(b"buyer", None)
+        event["_authorized"] = lambda: channel.owns(b"impostor", permit)
+        await events.to_device(1, event)
+        assert len(socket.sent) == 2
+        event["_authorized"] = lambda: channel.owns(b"buyer", permit)
+        await events.to_device(1, event)
+        await events.to_device(1, {**event, "id_evento": "f" * 32})
+        assert len(socket.sent) == 3
+        assert "|64|300|" in socket.sent[-1]["p"]
+        assert socket.sent[-1]["mac"] == signature(peer.key, socket.sent[-1]["p"])
+        await channel.release(b"buyer", permit)
+        assert socket.sent[-1]["p"].startswith("n|")
 
     asyncio.run(exercise())
 

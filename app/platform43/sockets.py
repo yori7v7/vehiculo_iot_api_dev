@@ -1,10 +1,8 @@
 """WSS de navegador con ticket de un uso y canal de dispositivo independiente."""
 import asyncio
 import logging
-import time
 from datetime import UTC, datetime
 from hmac import compare_digest
-from pathlib import Path
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -23,8 +21,6 @@ from .security import Actor, Database, authorized_unit, digest, missing, one, un
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/plataforma", tags=["4.3 WebSocket"])
 ORIGINAL_PROTOCOL = "q6-q7-v1"
-ORIGINAL_APPROVAL = Path(r"C:\ProgramData\VehiculoIoT\Cutover43\dispatch.q6.supervised")
-ORIGINAL_WINDOW_S = 600
 
 
 @router.post("/vehiculos/{vehicle}/ticket", status_code=201)
@@ -143,14 +139,6 @@ class PlatformEvents(WebSocketManager):
         self.physical = PhysicalChannel(self.report_physical)
         self.controllers = {}
 
-    def original_allowed(self):
-        if not self.dispatch:
-            return False
-        try:
-            return 0 <= time.time() - ORIGINAL_APPROVAL.stat().st_mtime < ORIGINAL_WINDOW_S
-        except OSError:
-            return False
-
     async def controller_lost(self, actor, sub):
         slots = self.controllers.get(actor)
         if slots is None:
@@ -177,7 +165,7 @@ class PlatformEvents(WebSocketManager):
             return {"estado": ("inhibido" if not self.dispatch else
                                "disponible_con_ack" if ready else "sin_dispositivo"),
                     "protocolo_dispositivo": PROTOCOL, "dispositivo_listo": ready,
-                    "demo_original": bool(ready and peer and peer.original and self.original_allowed()),
+                    "demo_original": bool(self.dispatch and ready and peer and peer.original),
                     "demo_original_pendiente": bool(peer and peer.original_active())}
         device = self.devices.get(vehicle)
         return {
@@ -203,7 +191,7 @@ class PlatformEvents(WebSocketManager):
                     if kind == "demo_movimiento":
                         demo = self.physical.demo_lease
                         return bool(demo and demo[2] == event["id_demo"] and self.physical.owns(*demo[:2]))
-                    return code == 0 or (authorized() and (code != 64 or self.original_allowed()))
+                    return code == 0 or authorized()
                 authorized = event.get("_authorized", lambda: False)
                 millis = min(event["duracion_ms"], 300) if code in AUXILIARY else event["duracion_ms"]
                 await self.physical.emit("d" if kind == "demo_movimiento" else "m",
@@ -294,7 +282,7 @@ async def device(socket: WebSocket, vehicle: Id, db: Database):
                     return
                 await socket.accept()
                 events.physical.peer = peer
-            await events.physical.maintain(peer, lambda: events.dispatch, events.original_allowed)
+            await events.physical.maintain(peer, lambda: events.dispatch)
         except (ValueError, OSError, TimeoutError, HTTPException, DatabaseError, WebSocketDisconnect, RuntimeError):
             logger.info("Canal firmado del montacargas cerrado.")
         finally:

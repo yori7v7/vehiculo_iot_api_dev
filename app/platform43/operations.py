@@ -79,7 +79,7 @@ def allowed_command(cursor, key, vehicle, command_id, *, lock=False, check_origi
     command = next((item for item in commands.values() if item["id_comando"] == command_id), None)
     if not command:
         raise missing()
-    if check_original and command["codigo"] == 64 and not permits_original(commands):
+    if vehicle != VEHICLE and check_original and command["codigo"] == 64 and not permits_original(commands):
         raise conflict("DEMO original requiere todos los comandos del modelo habilitados y activos en la unidad.")
     return actor, command
 
@@ -127,8 +127,9 @@ def get_commands(vehicle: Id, actor: Actor, db: Database, request: Request):
 
 
 def original_available(vehicle, status, commands):
-    return permits_original(commands) and (status["demo_original"] or
-                                            (vehicle == VEHICLE and status["estado"] == "inhibido"))
+    if vehicle == VEHICLE:
+        return 64 in commands and (status["demo_original"] or status["estado"] == "inhibido")
+    return status["demo_original"] and permits_original(commands)
 
 
 @router.get("/vehiculos/{vehicle}/despacho")
@@ -139,10 +140,10 @@ def dispatch_status(vehicle: Id, actor: Actor, db: Database, request: Request):
         commands = command_catalog(cursor, row, current.role) if (
             current.role == "usuario" and row["activo"] and row["modelo_activo"]
         ) else {}
-        status["demo_original"] = status["demo_original"] and permits_original(commands)
-        status["demo_original_logica"] = vehicle == VEHICLE and status["estado"] == "inhibido" and permits_original(commands)
+        original_ready = original_available(vehicle, status, commands)
+        status["demo_original"] = status["demo_original"] and original_ready
+        status["demo_original_logica"] = vehicle == VEHICLE and status["estado"] == "inhibido" and original_ready
         if current.role == "usuario":
-            original_ready = original_available(vehicle, status, commands)
             status["revision_comandos"] = ",".join(
                 str(command["id_comando"]) for code, command in commands.items()
                 if code != 64 or original_ready
